@@ -12,19 +12,27 @@ public final class SimpleCursoredPage<T> implements CursoredPage<T> {
     private final PageRequest pageRequest;
     private final List<T> content;
     private final List<PageRequest.Cursor> cursors;
+    private final boolean hasNext;
     private final long totalElements;
 
-    public SimpleCursoredPage(PageRequest pageRequest, List<T> content, List<PageRequest.Cursor> cursors, long totalElements) {
+    public SimpleCursoredPage(PageRequest pageRequest, List<T> content, List<PageRequest.Cursor> cursors,
+                              boolean hasNext, long totalElements) {
         this.pageRequest = pageRequest;
         this.content = content;
         this.cursors = cursors;
+        this.hasNext = hasNext;
         this.totalElements = totalElements;
     }
 
     @Override public List<T> content() { return content; }
     @Override public boolean hasContent() { return !content.isEmpty(); }
     @Override public int numberOfElements() { return content.size(); }
-    @Override public boolean hasNext() { return content.size() == pageRequest.size(); }
+    // Cursor paging has no COUNT-based alternative (the count is of the WHOLE result, not of what
+    // lies beyond this page), so hasNext is always the caller's own stored flag: computed from an
+    // overfetched (size + 1) row that was trimmed off before this page was built, never recomputed
+    // here from content.size() == pageRequest.size() — that heuristic is wrong on the true last page
+    // when it happens to be exactly full. See CursorPageEmitter.
+    @Override public boolean hasNext() { return hasNext; }
     @Override public boolean hasPrevious() { return pageRequest.cursor().isPresent(); }
     @Override public PageRequest pageRequest() { return pageRequest; }
     @Override public PageRequest.Cursor cursor(int index) { return cursors.get(index); }

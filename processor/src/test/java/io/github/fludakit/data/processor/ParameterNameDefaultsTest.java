@@ -199,11 +199,14 @@ class ParameterNameDefaultsTest {
         compile(sourceDir, classesDir, generatedDir, "Note.java", "Notes.java");
         String impl = sqlFlat(generatedDir.resolve("pnspecial/Notes_.java"));
 
-        assertTrue(impl.contains("LIMITED_SQL = \"SELECT \"id\", \"title\" FROM \"notes\" WHERE \"title\" = :title\""),
+        // The Limit is the row window, bound from its maxResults()/startAt(), never a WHERE criterion.
+        assertTrue(impl.contains("LIMITED_SQL = \"SELECT \"id\", \"title\" FROM \"notes\" WHERE \"title\" = :title"
+                        + " LIMIT :limit OFFSET :offset\""),
                 "only the attribute parameter must appear in the WHERE:" + System.lineSeparator() + impl);
         String limitedBody = impl.substring(impl.indexOf("public List<Note> limited"));
         limitedBody = limitedBody.substring(0, limitedBody.indexOf("@Override", 1));
-        assertTrue(limitedBody.contains(".param(\"title\", title)") && !limitedBody.contains(".param(\"limit\""),
+        assertTrue(limitedBody.contains(".param(\"title\", title)")
+                        && !limitedBody.contains(".param(\"limit\", limit)"),
                 "Limit must not become an entity attribute bind in limited():"
                         + System.lineSeparator() + limitedBody);
     }

@@ -363,6 +363,231 @@ class QueryByMethodNameEmissionTest {
     }
 
     @Test
+    void limitParameterBindsItsRowCapAndOffsetAfterTheOrderBy() throws Exception {
+        // Jakarta Data: a Limit parameter caps the result at maxResults() and skips startAt() - 1 rows, after
+        // the sort. The scanner recognised the parameter, but the select shell swapped its window for an
+        // unpaged one and nothing bound it, so every matching row came back. The values are known only at
+        // call time, so both shipped dialects render a bound LIMIT :limit OFFSET :offset after the ORDER BY
+        // (from the name or from @OrderBy), bound from the argument; a criterion on a "limit" attribute keeps
+        // its own name. A method without a Limit keeps exactly the statement it had.
+        for (String dialect : List.of("h2", "postgresql")) {
+            Path sourceDir = Files.createDirectories(workspace.resolve("src/limit-" + dialect));
+            Path classesDir = Files.createDirectories(workspace.resolve("classes-limit-" + dialect));
+            Path generatedDir = Files.createDirectories(workspace.resolve("generated-limit-" + dialect));
+
+            Files.writeString(sourceDir.resolve("Memo.java"), """
+                    package limitq;
+                    @io.github.fludakit.data.annotation.Entity
+                    public class Memo {
+                        public Long id;
+                        public String name;
+                        public int age;
+                        public int limit;
+                        public Long getId() { return id; }
+                        public void setId(Long id) { this.id = id; }
+                        public String getName() { return name; }
+                        public void setName(String name) { this.name = name; }
+                        public int getAge() { return age; }
+                        public void setAge(int age) { this.age = age; }
+                        public int getLimit() { return limit; }
+                        public void setLimit(int limit) { this.limit = limit; }
+                    }
+                    """);
+            Files.writeString(sourceDir.resolve("Memos.java"), """
+                    package limitq;
+                    import jakarta.data.Limit;
+                    import jakarta.data.repository.CrudRepository;
+                    import jakarta.data.repository.Find;
+                    import jakarta.data.repository.OrderBy;
+                    import jakarta.data.repository.Repository;
+                    import java.util.List;
+                    @Repository
+                    public interface Memos extends CrudRepository<Memo, Long> {
+                        List<Memo> findByNameOrderByAgeAsc(String name, Limit limit);
+                        @Find
+                        @OrderBy("age")
+                        List<Memo> named(String name, Limit window);
+                        @Find
+                        List<Memo> capped(int limit, Limit window);
+                        List<Memo> findByNameOrderByAgeDesc(String name);
+                    }
+                    """);
+
+            compileWithDialect(sourceDir, classesDir, generatedDir, dialect, "Memo.java", "Memos.java");
+
+            String impl = sqlFlat(generatedDir.resolve("limitq/Memos_.java"));
+            String select = "SELECT \"id\", \"name\", \"age\", \"limit\" FROM \"memos\" WHERE ";
+            String byName = select + "\"name\" = :name ORDER BY \"age\" ASC LIMIT :limit OFFSET :offset\"";
+            assertOperatorConstant(impl, "FIND_BY_NAME_ORDER_BY_AGE_ASC_SQL", byName, "param(\"name\", name)");
+            assertOperatorConstant(impl, "NAMED_SQL", byName, "param(\"name\", name)");
+            assertOperatorConstant(impl, "CAPPED_SQL",
+                    select + "\"limit\" = :limit LIMIT :_limit OFFSET :offset\"", "param(\"limit\", limit)");
+            assertOperatorConstant(impl, "FIND_BY_NAME_ORDER_BY_AGE_DESC_SQL",
+                    select + "\"name\" = :name ORDER BY \"age\" DESC\"", "param(\"name\", name)");
+            // maxResults() is the cap; startAt() is 1-based, so startAt() - 1 rows are skipped.
+            assertLimitBound(impl, "public List<Memo> findByNameOrderByAgeAsc(String name, Limit limit)",
+                    ".param(\"limit\", limit.maxResults()) .param(\"offset\", limit.startAt() - 1)"
+                            + " .param(\"name\", name)");
+            assertLimitBound(impl, "public List<Memo> named(String name, Limit window)",
+                    ".param(\"limit\", window.maxResults()) .param(\"offset\", window.startAt() - 1)"
+                            + " .param(\"name\", name)");
+            assertLimitBound(impl, "public List<Memo> capped(int limit, Limit window)",
+                    ".param(\"_limit\", window.maxResults()) .param(\"offset\", window.startAt() - 1)"
+                            + " .param(\"limit\", limit)");
+            assertFalse(bodyOf(impl, "public List<Memo> findByNameOrderByAgeDesc(String name)").contains("offset"),
+                    dialect + ": a method without a Limit binds no row window:" + System.lineSeparator() + impl);
+        }
+    }
+
+    /** The generated method {@code signature} binds {@code bindings}, in that order. */
+    private static void assertLimitBound(String impl, String signature, String bindings) {
+        assertTrue(bodyOf(impl, signature).contains(bindings),
+                signature + " must bind `" + bindings + "`:" + System.lineSeparator() + impl);
+    }
+
+    /** The projection of the paging fixture's {@code Memo}, up to its {@code WHERE}. */
+    private static final String PAGING_SELECT =
+            "SELECT \"id\", \"name\", \"limit\", \"offset\", \"cursor0\", \"cursor1\" FROM \"memos\" WHERE ";
+
+    @Test
+    void offsetPageBindNamesStepAsideForACriterionOfTheSameName() throws Exception {
+        // A PageRequest page binds its row cap as :limit and its skipped rows as :offset, then the method's own
+        // criteria. A criterion on a "limit" or "offset" attribute was bound under the same name after them,
+        // overwriting the page's value, and findByOffset did not even compile: its generated local
+        // "long offset" redeclared the parameter. Like a Limit parameter's, the page's names now step aside
+        // (_limit, _offset); a paged finder without such a criterion keeps the statement and bindings it had.
+        Path sourceDir = Files.createDirectories(workspace.resolve("src/offset-names"));
+        Path classesDir = Files.createDirectories(workspace.resolve("classes-offset-names"));
+        Path generatedDir = Files.createDirectories(workspace.resolve("generated-offset-names"));
+        writePagingFixture(sourceDir, """
+                package pagingq;
+                import jakarta.data.page.Page;
+                import jakarta.data.page.PageRequest;
+                import jakarta.data.repository.CrudRepository;
+                import jakarta.data.repository.Find;
+                import jakarta.data.repository.Repository;
+                @Repository
+                public interface Memos extends CrudRepository<Memo, Long> {
+                    Page<Memo> findByOffset(int offset, PageRequest pageRequest);
+                    @Find
+                    Page<Memo> capped(int limit, PageRequest pageRequest);
+                    Page<Memo> findByName(String name, PageRequest pageRequest);
+                }
+                """);
+
+        compileWithDialect(sourceDir, classesDir, generatedDir, "h2", "Memo.java", "Memos.java");
+
+        String impl = sqlFlat(generatedDir.resolve("pagingq/Memos_.java"));
+        assertTrue(impl.contains("FIND_BY_OFFSET_SQL = \"" + PAGING_SELECT + "\"offset\" = :offset\""),
+                "the criterion keeps its own name:" + System.lineSeparator() + impl);
+        String byOffset = "public Page<Memo> findByOffset(int offset, PageRequest pageRequest)";
+        assertLimitBound(impl, byOffset, "long _offset = (pageRequest.page() - 1) * pageRequest.size();");
+        assertLimitBound(impl, byOffset, ".sql(FIND_BY_OFFSET_SQL + \" LIMIT :limit OFFSET :_offset\")"
+                + " .param(\"limit\", pageRequest.size()) .param(\"_offset\", _offset) .param(\"offset\", offset)");
+        assertTrue(impl.contains("CAPPED_SQL = \"" + PAGING_SELECT + "\"limit\" = :limit\""),
+                "the criterion keeps its own name:" + System.lineSeparator() + impl);
+        assertLimitBound(impl, "public Page<Memo> capped(int limit, PageRequest pageRequest)",
+                ".sql(CAPPED_SQL + \" LIMIT :_limit OFFSET :offset\") .param(\"_limit\", pageRequest.size())"
+                        + " .param(\"offset\", offset) .param(\"limit\", limit)");
+        String byName = "public Page<Memo> findByName(String name, PageRequest pageRequest)";
+        assertLimitBound(impl, byName, "long offset = (pageRequest.page() - 1) * pageRequest.size();");
+        assertLimitBound(impl, byName, ".sql(FIND_BY_NAME_SQL + \" LIMIT :limit OFFSET :offset\")"
+                + " .param(\"limit\", pageRequest.size()) .param(\"offset\", offset) .param(\"name\", name)");
+    }
+
+    @Test
+    void cursorPageBindNamesStepAsideForACriterionOfTheSameName() throws Exception {
+        // A cursored page binds its row cap as :limit and its cursor keys as :cursor0, :cursor1, ..., then the
+        // method's own criteria. A criterion of one of those names was bound under it after them, so its value
+        // replaced the cursor key (or the cap) and even the first page seeked past it. The page's names now
+        // step aside one by one (_cursor0, _cursor1, _limit); a cursored finder without such a criterion keeps
+        // the statement and bindings it had.
+        Path sourceDir = Files.createDirectories(workspace.resolve("src/cursor-names"));
+        Path classesDir = Files.createDirectories(workspace.resolve("classes-cursor-names"));
+        Path generatedDir = Files.createDirectories(workspace.resolve("generated-cursor-names"));
+        writePagingFixture(sourceDir, """
+                package pagingq;
+                import jakarta.data.page.CursoredPage;
+                import jakarta.data.page.PageRequest;
+                import jakarta.data.repository.CrudRepository;
+                import jakarta.data.repository.Find;
+                import jakarta.data.repository.OrderBy;
+                import jakarta.data.repository.Repository;
+                @Repository
+                public interface Memos extends CrudRepository<Memo, Long> {
+                    @Find
+                    @OrderBy("name")
+                    CursoredPage<Memo> keyed(int cursor0, PageRequest pageRequest);
+                    @Find
+                    @OrderBy("name")
+                    @OrderBy("id")
+                    CursoredPage<Memo> keyedTwice(int cursor1, int limit, PageRequest pageRequest);
+                    @Find
+                    @OrderBy("name")
+                    CursoredPage<Memo> named(String name, PageRequest pageRequest);
+                }
+                """);
+
+        compileWithDialect(sourceDir, classesDir, generatedDir, "h2", "Memo.java", "Memos.java");
+
+        String impl = sqlFlat(generatedDir.resolve("pagingq/Memos_.java"));
+        String cursor0 = "pageRequest.cursor().map(c -> c.get(0)).orElse(null)";
+        String cursor1 = "pageRequest.cursor().map(c -> c.get(1)).orElse(null)";
+        assertTrue(impl.contains("CURSOR_KEYED_SQL = \"" + PAGING_SELECT + "\"cursor0\" = :cursor0"
+                        + " AND (:_cursor0 IS NULL OR ((\"name\" > :_cursor0))) ORDER BY \"name\" ASC\""),
+                "the first cursor key must step aside for the cursor0 criterion:" + System.lineSeparator() + impl);
+        String keyed = "public CursoredPage<Memo> keyed(int cursor0, PageRequest pageRequest)";
+        assertLimitBound(impl, keyed, "String sql = CURSOR_KEYED_SQL + \" LIMIT :limit\";");
+        assertLimitBound(impl, keyed, ".param(\"limit\", pageRequest.size() + 1) .param(\"_cursor0\", " + cursor0 + ")"
+                + " .param(\"cursor0\", cursor0)");
+        assertTrue(impl.contains("CURSOR_KEYED_TWICE_SQL = \"" + PAGING_SELECT
+                        + "\"cursor1\" = :cursor1 AND \"limit\" = :limit AND (:cursor0 IS NULL OR"
+                        + " ((\"name\" > :cursor0) OR ((\"name\" = :cursor0 OR (\"name\" IS NULL AND :cursor0 IS NULL))"
+                        + " AND \"id\" > :_cursor1))) ORDER BY \"name\" ASC, \"id\" ASC\""),
+                "only the clashing cursor key must step aside:" + System.lineSeparator() + impl);
+        String keyedTwice = "public CursoredPage<Memo> keyedTwice(int cursor1, int limit, PageRequest pageRequest)";
+        assertLimitBound(impl, keyedTwice, "String sql = CURSOR_KEYED_TWICE_SQL + \" LIMIT :_limit\";");
+        assertLimitBound(impl, keyedTwice, ".param(\"_limit\", pageRequest.size() + 1) .param(\"cursor0\", " + cursor0
+                + ") .param(\"_cursor1\", " + cursor1 + ") .param(\"cursor1\", cursor1) .param(\"limit\", limit)");
+        assertTrue(impl.contains("CURSOR_NAMED_SQL = \"" + PAGING_SELECT + "\"name\" = :name"
+                        + " AND (:cursor0 IS NULL OR ((\"name\" > :cursor0))) ORDER BY \"name\" ASC\""),
+                "a cursored finder without a clash keeps its statement:" + System.lineSeparator() + impl);
+        String named = "public CursoredPage<Memo> named(String name, PageRequest pageRequest)";
+        assertLimitBound(impl, named, "String sql = CURSOR_NAMED_SQL + \" LIMIT :limit\";");
+        assertLimitBound(impl, named, ".param(\"limit\", pageRequest.size() + 1) .param(\"cursor0\", " + cursor0 + ")"
+                + " .param(\"name\", name)");
+    }
+
+    /** Writes {@code Memo} (id, name and an int attribute per window bind name) and the given {@code Memos}. */
+    private static void writePagingFixture(Path sourceDir, String memosSource) throws Exception {
+        Files.writeString(sourceDir.resolve("Memo.java"), """
+                package pagingq;
+                @io.github.fludakit.data.annotation.Entity
+                public class Memo {
+                    public Long id;
+                    public String name;
+                    public int limit;
+                    public int offset;
+                    public int cursor0;
+                    public int cursor1;
+                    public Long getId() { return id; }
+                    public void setId(Long id) { this.id = id; }
+                    public String getName() { return name; }
+                    public void setName(String name) { this.name = name; }
+                    public int getLimit() { return limit; }
+                    public void setLimit(int limit) { this.limit = limit; }
+                    public int getOffset() { return offset; }
+                    public void setOffset(int offset) { this.offset = offset; }
+                    public int getCursor0() { return cursor0; }
+                    public void setCursor0(int cursor0) { this.cursor0 = cursor0; }
+                    public int getCursor1() { return cursor1; }
+                    public void setCursor1(int cursor1) { this.cursor1 = cursor1; }
+                }
+                """);
+        Files.writeString(sourceDir.resolve("Memos.java"), memosSource);
+    }
+
+    @Test
     void rejectsPredicatePropertyThatDoesNotResolve() throws Exception {
         // The bare fallback used to snake-case the property into a column with no diagnostic, so a
         // typo produced SQL against a column that does not exist.

@@ -2,9 +2,11 @@ package io.github.fludakit.data.sql;
 
 import io.github.fludakit.data.metadata.TypeDefinition;
 import io.github.fludakit.data.query.Connector;
+import io.github.fludakit.data.query.LikePattern;
 import io.github.fludakit.data.query.LimitSpec;
 import io.github.fludakit.data.query.Operator;
 import io.github.fludakit.data.query.Order;
+import io.github.fludakit.data.query.ParamBinding;
 import io.github.fludakit.data.query.Predicate;
 import io.github.fludakit.data.query.QueryDefinition;
 import io.github.fludakit.data.query.ResultKind;
@@ -216,6 +218,27 @@ class SqlBuilderBuildTest {
                         List.of(pred(Predicate.of("status", Operator.EQ, "status"))),
                         List.of(new SortSpec("status", false, false)),
                         new Window.None(new LimitSpec(5, 0))));
+    }
+
+    @Test
+    void limitWindowBindsItsRowCapAndOffsetAfterTheOrderByInTheDialectsSpelling() {
+        // A Limit parameter is known only when the method runs, so its window renders two bound parameters
+        // after the ORDER BY, spelled by the dialect. A criterion already bound as :limit keeps that name.
+        QueryDefinition.Read read = new QueryDefinition.Read(ResultKind.LIST,
+                List.of(pred(Predicate.of("status", Operator.EQ, "limit"))),
+                List.of(new ParamBinding(0, "limit", LikePattern.NONE)), false,
+                Order.Static.of(List.of(new SortSpec("status", false, false))), new Window.Limit(1));
+        String select = "SELECT \"id\", \"status\", \"customer_id\" FROM \"order_table\""
+                + " WHERE \"status\" = :limit ORDER BY \"status\" DESC";
+        assertEquals(select + " LIMIT :_limit OFFSET :offset", new SqlBuilder(ATTRIBUTES).sql(read));
+        SqlDialect fetchDialect = new AnsiSqlDialect() {
+            @Override
+            public String limitOffsetClause(String limitExpression, String offsetExpression) {
+                return " OFFSET " + offsetExpression + " ROWS FETCH NEXT " + limitExpression + " ROWS ONLY";
+            }
+        };
+        assertEquals(select + " OFFSET :offset ROWS FETCH NEXT :_limit ROWS ONLY",
+                new SqlBuilder(ATTRIBUTES).dialect(fetchDialect).sql(read));
     }
 
     @Test

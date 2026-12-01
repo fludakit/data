@@ -26,4 +26,10 @@ public interface TeamRepository extends CrudRepository<Team, Long> {
     @Find
     @OrderBy("players.name")
     CursoredPage<Team> orderedByPlayerName(PageRequest pageRequest);
+
+    // The same to-many cursor sort over the teams of one name: the criterion filters the teams inside the grouped
+    // shell, qualified because players has a name column too, and the seek runs in the derived table's own WHERE.
+    @Find
+    @OrderBy("players.name")
+    CursoredPage<Team> namedOrderedByPlayerName(@By("name") String name, PageRequest pageRequest);
 }

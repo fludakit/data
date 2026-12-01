@@ -79,25 +79,26 @@ final class WriteEmitter {
             return null;
         }
 
+        LocalNames locals = LocalNames.of(method);
         if (op == Operation.SAVE) {
-            return emitSave(ctx, method);
+            return emitSave(ctx, method, locals);
         }
         if (op == Operation.INSERT) {
-            return emitInsert(ctx, method);
+            return emitInsert(ctx, method, locals);
         }
         if (op == Operation.UPDATE) {
-            return emitUpdate(ctx, method);
+            return emitUpdate(ctx, method, locals);
         }
         if (op == Operation.DELETE && method.query() instanceof QueryDefinition.DeleteById) {
-            return emitDeleteById(ctx, method);
+            return emitDeleteById(ctx, method, locals);
         }
         if (op == Operation.DELETE && method.query() instanceof QueryDefinition.DeleteWhere) {
-            return emitDeleteBy(ctx, method);
+            return emitDeleteBy(ctx, method, locals);
         }
         return null;
     }
 
-    private MethodSpec emitSave(RepositoryContext ctx, MethodContext method) {
+    private MethodSpec emitSave(RepositoryContext ctx, MethodContext method, LocalNames locals) {
         MethodSpec.Builder builder = MethodOverrides.resolveOverride(
                 method.method(), resolveTypeFor(method.method()), types,
                 ClassName.bestGuess(ctx.entity().typeName()));
@@ -132,29 +133,30 @@ final class WriteEmitter {
 
         for (CascadeStep step : plan.steps()) {
             if (step.mode() == CascadeMode.PRE_INSERT) {
-                cascades.emitPreInsertStep(body, step, ctx, entityVar);
+                cascades.emitPreInsertStep(body, step, ctx, entityVar, locals);
             }
         }
 
         // null id → insert + keyholder; id present → upsert/update
+        String keysVar = locals.name("keys");
         body.add("if ($L.getId() == null) {\n", entityVar);
-        body.add("    $T $L = new $T();\n", GENERATED_KEY_HOLDER, "keys",
+        body.add("    $T $L = new $T();\n", GENERATED_KEY_HOLDER, keysVar,
                 GENERATED_KEY_HOLDER);
-        body.add("    jdbcClient.sql($L)", insertConstName);
+        body.add("    $L.sql($L)", locals.jdbcClient(), insertConstName);
         bindings.appendNonIdBindings(body, entity, entityVar);
-        body.add(".update($L);\n", "keys");
-        bindings.applyGeneratedKey(body, entityVar, "keys", idTypeFqn);
+        body.add(".update($L);\n", keysVar);
+        bindings.applyGeneratedKey(body, entityVar, keysVar, idTypeFqn);
         body.add("} else {\n");
-        body.add("    jdbcClient.sql($L)", upsertConstName);
+        body.add("    $L.sql($L)", locals.jdbcClient(), upsertConstName);
         bindings.appendAllBindings(body, entity, entityVar);
         body.add(".update();\n");
         body.add("}");
 
-        builder.addCode(ExceptionTranslation.wrap(body.build()));
+        builder.addCode(ExceptionTranslation.wrap(body.build(), locals.name("e")));
 
         for (CascadeStep step : plan.steps()) {
             if (step.mode() != CascadeMode.PRE_INSERT) {
-                cascades.emitPostCascadeStep(step, ctx, entityVar, builder::addStatement);
+                cascades.emitPostCascadeStep(step, ctx, entityVar, locals, builder::addStatement);
             }
         }
 
@@ -165,7 +167,7 @@ final class WriteEmitter {
         return builder.build();
     }
 
-    private MethodSpec emitInsert(RepositoryContext ctx, MethodContext method) {
+    private MethodSpec emitInsert(RepositoryContext ctx, MethodContext method, LocalNames locals) {
         MethodSpec.Builder builder = MethodOverrides.resolveOverride(
                 method.method(), resolveTypeFor(method.method()), types,
                 ClassName.bestGuess(ctx.entity().typeName()));
@@ -187,28 +189,29 @@ final class WriteEmitter {
 
         for (CascadeStep step : plan.steps()) {
             if (step.mode() == CascadeMode.PRE_INSERT) {
-                cascades.emitPreInsertStep(body, step, ctx, entityVar);
+                cascades.emitPreInsertStep(body, step, ctx, entityVar, locals);
             }
         }
 
+        String keysVar = locals.name("keys");
         body.add("if ($L.getId() == null) {\n", entityVar);
-        body.add("    $T $L = new $T();\n", GENERATED_KEY_HOLDER, "keys",
+        body.add("    $T $L = new $T();\n", GENERATED_KEY_HOLDER, keysVar,
                 GENERATED_KEY_HOLDER);
-        body.add("    jdbcClient.sql($L)", insertWithoutId);
+        body.add("    $L.sql($L)", locals.jdbcClient(), insertWithoutId);
         bindings.appendNonIdBindings(body, entity, entityVar);
-        body.add(".update($L);\n", "keys");
-        bindings.applyGeneratedKey(body, entityVar, "keys", idTypeFqn);
+        body.add(".update($L);\n", keysVar);
+        bindings.applyGeneratedKey(body, entityVar, keysVar, idTypeFqn);
         body.add("} else {\n");
-        body.add("    jdbcClient.sql($L)", insertWithId);
+        body.add("    $L.sql($L)", locals.jdbcClient(), insertWithId);
         bindings.appendAllBindings(body, entity, entityVar);
         body.add(".update();\n");
         body.add("}");
 
-        builder.addCode(ExceptionTranslation.wrap(body.build()));
+        builder.addCode(ExceptionTranslation.wrap(body.build(), locals.name("e")));
 
         for (CascadeStep step : plan.steps()) {
             if (step.mode() != CascadeMode.PRE_INSERT) {
-                cascades.emitPostCascadeStep(step, ctx, entityVar, builder::addStatement);
+                cascades.emitPostCascadeStep(step, ctx, entityVar, locals, builder::addStatement);
             }
         }
 
@@ -219,7 +222,7 @@ final class WriteEmitter {
         return builder.build();
     }
 
-    private MethodSpec emitUpdate(RepositoryContext ctx, MethodContext method) {
+    private MethodSpec emitUpdate(RepositoryContext ctx, MethodContext method, LocalNames locals) {
         MethodSpec.Builder builder = MethodOverrides.resolveOverride(
                 method.method(), resolveTypeFor(method.method()), types,
                 ClassName.bestGuess(ctx.entity().typeName()));
@@ -236,12 +239,12 @@ final class WriteEmitter {
         CodeBlock.Builder body = CodeBlock.builder();
         boolean returnsEntity = method.resultKind() == ResultKind.SINGLE;
 
-        body.add("jdbcClient.sql($L)", constName);
+        body.add("$L.sql($L)", locals.jdbcClient(), constName);
         bindings.appendNonIdBindings(body, entity, entityVar);
         body.add(".param($S, $L.getId()).update();\n", "id", entityVar);
 
         for (CascadeStep step : plan.steps()) {
-            cascades.emitPostCascadeStep(step, ctx, entityVar, code -> {
+            cascades.emitPostCascadeStep(step, ctx, entityVar, locals, code -> {
                 body.add(code);
                 body.add("\n");
             });
@@ -249,11 +252,11 @@ final class WriteEmitter {
 
         if (returnsEntity) body.add("return $L;", entityVar);
 
-        builder.addCode(ExceptionTranslation.wrap(body.build()));
+        builder.addCode(ExceptionTranslation.wrap(body.build(), locals.name("e")));
         return builder.build();
     }
 
-    private MethodSpec emitDeleteById(RepositoryContext ctx, MethodContext method) {
+    private MethodSpec emitDeleteById(RepositoryContext ctx, MethodContext method, LocalNames locals) {
         MethodSpec.Builder builder = MethodOverrides.resolveOverride(
                 method.method(), resolveTypeFor(method.method()), types,
                 ClassName.bestGuess(ctx.entity().typeName()));
@@ -270,15 +273,15 @@ final class WriteEmitter {
         String parentIdExpr = method.firstParameterIsEntity(entity) ? entityVar + ".getId()" : entityVar;
 
         CodeBlock.Builder body = CodeBlock.builder();
-        cascades.emitCascadePreDelete(body, ctx, plan, parentIdExpr);
-        body.add("jdbcClient.sql($L).param($S, $L).update();\n", constName, "id", parentIdExpr);
-        cascades.emitCascadePostDelete(body, ctx, plan);
+        cascades.emitCascadePreDelete(body, ctx, plan, parentIdExpr, locals);
+        body.add("$L.sql($L).param($S, $L).update();\n", locals.jdbcClient(), constName, "id", parentIdExpr);
+        cascades.emitCascadePostDelete(body, ctx, plan, locals);
 
-        builder.addCode(ExceptionTranslation.wrap(body.build()));
+        builder.addCode(ExceptionTranslation.wrap(body.build(), locals.name("e")));
         return builder.build();
     }
 
-    private MethodSpec emitDeleteBy(RepositoryContext ctx, MethodContext method) {
+    private MethodSpec emitDeleteBy(RepositoryContext ctx, MethodContext method, LocalNames locals) {
         MethodSpec.Builder builder = MethodOverrides.resolveOverride(
                 method.method(), resolveTypeFor(method.method()), types,
                 ClassName.bestGuess(ctx.entity().typeName()));
@@ -296,21 +299,21 @@ final class WriteEmitter {
         CascadePlan plan = isDeleteById ? CascadePlan.of(entity, method.writeKind()) : null;
 
         if (plan != null) {
-            cascades.emitCascadePreDelete(body, ctx, plan, parentIdExpr);
+            cascades.emitCascadePreDelete(body, ctx, plan, parentIdExpr, locals);
         }
 
         boolean isVoid = method.resultKind() == ResultKind.VOID;
         if (!isVoid) body.add("return ");
-        body.add("jdbcClient\n");
+        body.add("$L\n", locals.jdbcClient());
         body.add("    .sql($L)\n", constName);
         ParamBindingCode.append(body, method);
         body.add("    .update();\n");
 
         if (plan != null) {
-            cascades.emitCascadePostDelete(body, ctx, plan);
+            cascades.emitCascadePostDelete(body, ctx, plan, locals);
         }
 
-        builder.addCode(ExceptionTranslation.wrap(body.build()));
+        builder.addCode(ExceptionTranslation.wrap(body.build(), locals.name("e")));
         return builder.build();
     }
 
@@ -331,12 +334,12 @@ final class WriteEmitter {
     }
 
     /**
-     * Package-private pass-through to {@link Cascades#emitPostCascadeStep}; kept so
-     * {@code WriteEmitterCascadeTest} can drive the post-cascade renderer directly.
+     * Package-private pass-through to {@link Cascades#emitPostCascadeStep} for a method whose only parameter is
+     * {@code entityVar}; kept so {@code WriteEmitterCascadeTest} can drive the post-cascade renderer directly.
      */
     void emitPostCascadeStep(CascadeStep step, RepositoryContext ctx, String entityVar,
                              Consumer<CodeBlock> sink) {
-        cascades.emitPostCascadeStep(step, ctx, entityVar, sink);
+        cascades.emitPostCascadeStep(step, ctx, entityVar, new LocalNames(List.of(entityVar)), sink);
     }
 
     // ══ Cascade / child-table code (formerly CascadeSupport) ═══════════════
@@ -354,7 +357,8 @@ final class WriteEmitter {
          * Generates code for a single PRE_INSERT cascade step (composition association).
          * Inserts the child before the root so its generated ID can be bound as FK on the root row.
          */
-        void emitPreInsertStep(CodeBlock.Builder body, CascadeStep step, RepositoryContext ctx, String entityVar) {
+        void emitPreInsertStep(CodeBlock.Builder body, CascadeStep step, RepositoryContext ctx, String entityVar,
+                               LocalNames locals) {
             if (!(step.prop() instanceof TypeDefinition.Prop.Association assoc)) return;
             if (!(step.target() instanceof TypeDefinition.Entity childEntity)) return;
 
@@ -375,26 +379,27 @@ final class WriteEmitter {
 
             for (CascadeStep child : step.children()) {
                 if (child.mode() == CascadeMode.PRE_INSERT) {
-                    emitPreInsertStep(body, child, ctx, childVar);
+                    emitPreInsertStep(body, child, ctx, childVar, locals);
                 }
             }
 
+            String keysVar = locals.name("childKeys_" + assoc.name());
             body.add("    if ($L.getId() == null) {\n", childVar);
             body.add("        $T $L = new $T();\n", GENERATED_KEY_HOLDER,
-                    "childKeys_" + assoc.name(), GENERATED_KEY_HOLDER);
-            body.add("        jdbcClient.sql($L)", childInsertConst);
+                    keysVar, GENERATED_KEY_HOLDER);
+            body.add("        $L.sql($L)", locals.jdbcClient(), childInsertConst);
             bindings.appendNonIdBindings(body, childEntity, childVar);
-            body.add(".update($L);\n", "childKeys_" + assoc.name());
-            bindings.applyGeneratedKey(body, childVar, "childKeys_" + assoc.name(), childIdTypeFqn);
+            body.add(".update($L);\n", keysVar);
+            bindings.applyGeneratedKey(body, childVar, keysVar, childIdTypeFqn);
             body.add("    } else {\n");
-            body.add("        jdbcClient.sql($L)", childUpdateConst);
+            body.add("        $L.sql($L)", locals.jdbcClient(), childUpdateConst);
             bindings.appendAllBindings(body, childEntity, childVar);
             body.add(".update();\n");
             body.add("    }\n");
 
             for (CascadeStep child : step.children()) {
                 if (child.mode() != CascadeMode.PRE_INSERT) {
-                    emitPostCascadeStep(child, ctx, childVar, body::add);
+                    emitPostCascadeStep(child, ctx, childVar, locals, body::add);
                 }
             }
 
@@ -405,32 +410,35 @@ final class WriteEmitter {
          * Renders one post-cascade step and hands it to the sink. A step that contributes no code is
          * skipped, so a sink never receives an empty statement.
          *
-         * @param sink where the rendered step goes — a method body, a statement, or a loop body
+         * @param locals the names the method's body declares itself
+         * @param sink   where the rendered step goes — a method body, a statement, or a loop body
          */
-        void emitPostCascadeStep(CascadeStep step, RepositoryContext ctx, String entityVar,
+        void emitPostCascadeStep(CascadeStep step, RepositoryContext ctx, String entityVar, LocalNames locals,
                                  Consumer<CodeBlock> sink) {
-            CodeBlock code = buildPostCascadeCodeBlock(step, ctx, entityVar);
+            CodeBlock code = buildPostCascadeCodeBlock(step, ctx, entityVar, locals);
             if (!code.toString().isEmpty()) {
                 sink.accept(code);
             }
         }
 
-        private CodeBlock buildPostCascadeCodeBlock(CascadeStep step, RepositoryContext ctx, String entityVar) {
+        private CodeBlock buildPostCascadeCodeBlock(CascadeStep step, RepositoryContext ctx, String entityVar,
+                                                    LocalNames locals) {
             return switch (step.mode()) {
-                case UPDATE -> buildCompositionUpdateCodeBlock(step, ctx, entityVar);
-                case DIFF_SYNC -> buildDiffSyncCodeBlock(step, ctx, entityVar);
+                case UPDATE -> buildCompositionUpdateCodeBlock(step, ctx, entityVar, locals);
+                case DIFF_SYNC -> buildDiffSyncCodeBlock(step, ctx, entityVar, locals);
                 case REPLACE -> {
                     if (step.prop() instanceof TypeDefinition.Prop.ElementCollection ec) {
-                        yield buildElementCollectionReplaceCodeBlock(ctx, entityVar, ec);
+                        yield buildElementCollectionReplaceCodeBlock(ctx, entityVar, ec, locals);
                     }
                     yield CodeBlock.builder().build();
                 }
-                case CASCADE_DELETE -> buildCascadeDeleteCodeBlock(step, ctx, entityVar);
+                case CASCADE_DELETE -> buildCascadeDeleteCodeBlock(step, ctx, entityVar + ".getId()", locals);
                 default -> CodeBlock.builder().build();
             };
         }
 
-        private CodeBlock buildCompositionUpdateCodeBlock(CascadeStep step, RepositoryContext ctx, String entityVar) {
+        private CodeBlock buildCompositionUpdateCodeBlock(CascadeStep step, RepositoryContext ctx, String entityVar,
+                                                          LocalNames locals) {
             if (!(step.prop() instanceof TypeDefinition.Prop.Association assoc)) return CodeBlock.builder().build();
             if (!(step.target() instanceof TypeDefinition.Entity childEntity)) return CodeBlock.builder().build();
 
@@ -444,12 +452,12 @@ final class WriteEmitter {
 
             CodeBlock.Builder cascade = CodeBlock.builder();
             cascade.add("if ($L != null) {\n", childVar);
-            cascade.add("    jdbcClient.sql($L)", childUpdateConst);
+            cascade.add("    $L.sql($L)", locals.jdbcClient(), childUpdateConst);
             bindings.appendAllBindings(cascade, childEntity, childVar);
             cascade.add(".update();\n");
 
             for (CascadeStep child : step.children()) {
-                emitPostCascadeStep(child, ctx, childVar, code -> {
+                emitPostCascadeStep(child, ctx, childVar, locals, code -> {
                     cascade.add(code);
                     cascade.add("\n");
                 });
@@ -459,12 +467,17 @@ final class WriteEmitter {
             return cascade.build();
         }
 
-        private CodeBlock buildDiffSyncCodeBlock(CascadeStep step, RepositoryContext ctx, String entityVar) {
+        private CodeBlock buildDiffSyncCodeBlock(CascadeStep step, RepositoryContext ctx, String entityVar,
+                                                 LocalNames locals) {
             if (!(step.prop() instanceof TypeDefinition.Prop.EntityCollection ec)) return CodeBlock.builder().build();
             if (!(step.target() instanceof TypeDefinition.Entity childEntity)) return CodeBlock.builder().build();
 
             String collectionGetter = entityVar + "." + bindings.getter(ec.name()) + "()";
-            String childVar = "child_" + ec.name();
+            String childVar = locals.name("child_" + ec.name());
+            String existingIdsVar = locals.name("existingIds_" + ec.name());
+            String currentIdsVar = locals.name("currentIds_" + ec.name());
+            String keysVar = locals.name("ecKeys_" + ec.name());
+            String orphanIdVar = locals.name("orphanId");
             String parentIdExpr = entityVar + ".getId()";
 
             String inverseName = Bindings.findInverseRelationName(childEntity, ctx.entity().typeName());
@@ -490,80 +503,84 @@ final class WriteEmitter {
             CodeBlock.Builder cascade = CodeBlock.builder();
 
             ClassName childIdType = ClassName.bestGuess(childIdTypeFqn);
-            cascade.add("$T<$T> $L = new $T<>(jdbcClient\n",
-                    java.util.Set.class, childIdType, "existingIds_" + ec.name(), java.util.HashSet.class);
+            cascade.add("$T<$T> $L = new $T<>($L\n",
+                    java.util.Set.class, childIdType, existingIdsVar, java.util.HashSet.class, locals.jdbcClient());
             cascade.add("    .sql($L)\n", selectIdsConst);
             cascade.add("    .param($S, $L)\n", "parentId", parentIdExpr);
             cascade.add("    .query($T.class)\n", childIdType);
             cascade.add("    .list());\n");
 
             cascade.add("$T<$T> $L = new $T<>();\n",
-                    java.util.Set.class, childIdType, "currentIds_" + ec.name(), java.util.HashSet.class);
+                    java.util.Set.class, childIdType, currentIdsVar, java.util.HashSet.class);
 
             cascade.add("if ($L != null) {\n", collectionGetter);
             cascade.add("    for (var $L : $L) {\n", childVar, collectionGetter);
 
             cascade.add("        if ($L.getId() == null) {\n", childVar);
             cascade.add("            $T $L = new $T();\n", GENERATED_KEY_HOLDER,
-                    "ecKeys_" + ec.name(), GENERATED_KEY_HOLDER);
-            cascade.add("            jdbcClient.sql($L)", childInsertConst);
+                    keysVar, GENERATED_KEY_HOLDER);
+            cascade.add("            $L.sql($L)", locals.jdbcClient(), childInsertConst);
             bindings.appendChildNonIdBindings(cascade, childEntity, childVar, parentIdExpr, inverseName, ec.fkColumn());
-            cascade.add(".update($L);\n", "ecKeys_" + ec.name());
-            bindings.applyGeneratedKey(cascade, childVar, "ecKeys_" + ec.name(), childIdTypeFqn);
+            cascade.add(".update($L);\n", keysVar);
+            bindings.applyGeneratedKey(cascade, childVar, keysVar, childIdTypeFqn);
             cascade.add("        } else {\n");
-            cascade.add("            jdbcClient.sql($L)", childUpdateConst);
+            cascade.add("            $L.sql($L)", locals.jdbcClient(), childUpdateConst);
             bindings.appendChildPropBindings(cascade, childEntity, childVar, parentIdExpr, inverseName, ec.fkColumn());
             cascade.add(".update();\n");
             cascade.add("        }\n");
-            cascade.add("        $L.add($L.getId());\n", "currentIds_" + ec.name(), childVar);
+            cascade.add("        $L.add($L.getId());\n", currentIdsVar, childVar);
 
             for (CascadeStep child : step.children()) {
-                emitCascadeStepIntoLoop(cascade, child, ctx, childVar);
+                emitCascadeStepIntoLoop(cascade, child, ctx, childVar, locals);
             }
 
             cascade.add("    }\n");
             cascade.add("}\n");
 
-            cascade.add("$L.removeAll($L);\n", "existingIds_" + ec.name(), "currentIds_" + ec.name());
-            cascade.add("for ($T $L : $L) {\n", childIdType, "orphanId", "existingIds_" + ec.name());
-            cascade.add("    jdbcClient.sql($L).param($S, $L).param($S, $L).update();\n",
-                    deleteConst, "childId", "orphanId", "parentId", parentIdExpr);
+            cascade.add("$L.removeAll($L);\n", existingIdsVar, currentIdsVar);
+            cascade.add("for ($T $L : $L) {\n", childIdType, orphanIdVar, existingIdsVar);
+            cascade.add("    $L.sql($L).param($S, $L).param($S, $L).update();\n",
+                    locals.jdbcClient(), deleteConst, "childId", orphanIdVar, "parentId", parentIdExpr);
             cascade.add("}");
 
             return cascade.build();
         }
 
-        private void emitCascadeStepIntoLoop(CodeBlock.Builder body, CascadeStep step, RepositoryContext ctx, String entityVar) {
+        private void emitCascadeStepIntoLoop(CodeBlock.Builder body, CascadeStep step, RepositoryContext ctx,
+                                             String entityVar, LocalNames locals) {
             if (step.mode() == CascadeMode.PRE_INSERT) {
-                emitPreInsertStep(body, step, ctx, entityVar);
+                emitPreInsertStep(body, step, ctx, entityVar, locals);
             } else {
-                emitPostCascadeStep(step, ctx, entityVar, body::add);
+                emitPostCascadeStep(step, ctx, entityVar, locals, body::add);
             }
         }
 
-        private CodeBlock buildCascadeDeleteCodeBlock(CascadeStep step, RepositoryContext ctx, String parentIdExpr) {
+        private CodeBlock buildCascadeDeleteCodeBlock(CascadeStep step, RepositoryContext ctx, String parentIdExpr,
+                                                      LocalNames locals) {
             if (step.prop() instanceof TypeDefinition.Prop.EntityCollection ec
                     && step.target() instanceof TypeDefinition.Entity childEntity) {
                 SqlBuilder childSb = new SqlBuilder(childEntity);
                 childSb.dialect(dialect);
                 String deleteSql = childSb.deleteByFk(childEntity.tableName(), ec.fkColumn());
                 String deleteConst = ctx.registerConstant("EC_COLL_DELETE_" + ec.name().toUpperCase(), deleteSql);
-                return CodeBlock.builder().add("jdbcClient.sql($L).param($S, $L).update()",
-                        deleteConst, "parentId", parentIdExpr).build();
+                return CodeBlock.builder().add("$L.sql($L).param($S, $L).update()",
+                        locals.jdbcClient(), deleteConst, "parentId", parentIdExpr).build();
             }
             return CodeBlock.builder().build();
         }
 
-        private CodeBlock buildElementCollectionReplaceCodeBlock(RepositoryContext ctx,
-                                                                 String entityVar, TypeDefinition.Prop.ElementCollection ec) {
+        private CodeBlock buildElementCollectionReplaceCodeBlock(RepositoryContext ctx, String entityVar,
+                                                                 TypeDefinition.Prop.ElementCollection ec,
+                                                                 LocalNames locals) {
             String getterName = entityVar + ".get" + bindings.capitalize(ec.name()) + "()";
             String parentIdExpr = entityVar + ".getId()";
 
             TypeDefinition elementType = ec.definition();
             if (elementType == null) return CodeBlock.builder().build();
 
+            String elementVar = locals.name("element");
             List<Leaf> leaves = new ArrayList<>();
-            collectLeaves(elementType, leaves, "element", "");
+            collectLeaves(elementType, leaves, elementVar, "");
 
             List<String> columns = new ArrayList<>();
             columns.add(ec.fkColumn());
@@ -583,11 +600,11 @@ final class WriteEmitter {
             String deleteConst = ctx.registerConstant("EC_DELETE_" + ec.name().toUpperCase(), deleteSql);
 
             CodeBlock.Builder cascade = CodeBlock.builder();
-            cascade.add("jdbcClient.sql($L).param($S, $L).update();\n",
-                    deleteConst, "parentId", parentIdExpr);
+            cascade.add("$L.sql($L).param($S, $L).update();\n",
+                    locals.jdbcClient(), deleteConst, "parentId", parentIdExpr);
             cascade.add("if ($L != null) {\n", getterName);
-            cascade.add("    for (var element : $L) {\n", getterName);
-            cascade.add("        jdbcClient.sql($L)", insertConst);
+            cascade.add("    for (var $L : $L) {\n", elementVar, getterName);
+            cascade.add("        $L.sql($L)", locals.jdbcClient(), insertConst);
             cascade.add(".param($S, $L)", "parentId", parentIdExpr);
             for (Leaf leaf : leaves) {
                 cascade.add(".param($S, $L)", leaf.columnName(), leaf.binding());
@@ -637,7 +654,7 @@ final class WriteEmitter {
         }
 
         void emitCascadePreDelete(CodeBlock.Builder body, RepositoryContext ctx, CascadePlan plan,
-                                  String parentIdExpr) {
+                                  String parentIdExpr, LocalNames locals) {
             SqlBuilder lifecycle = new SqlBuilder(ctx.entity());
             lifecycle.dialect(dialect);
 
@@ -651,8 +668,8 @@ final class WriteEmitter {
                 }
                 String loadSql = lifecycle.selectForeignKey(assoc.fkColumn());
                 String loadConst = ctx.registerConstant("LOAD_FK_" + assoc.name().toUpperCase(), loadSql);
-                body.add("Long $L = jdbcClient.sql($L).param($S, $L).query(Long.class).single();\n",
-                        "childId_" + assoc.name(), loadConst, "id", parentIdExpr);
+                body.add("Long $L = $L.sql($L).param($S, $L).query(Long.class).single();\n",
+                        locals.name("childId_" + assoc.name()), locals.jdbcClient(), loadConst, "id", parentIdExpr);
             }
 
             for (CascadeStep step : plan.steps()) {
@@ -677,11 +694,13 @@ final class WriteEmitter {
                 }
                 String deleteSql = lifecycle.deleteByFk(table, fkColumn);
                 String deleteConst = ctx.registerConstant(constBase, deleteSql);
-                body.add("jdbcClient.sql($L).param($S, $L).update();\n", deleteConst, "parentId", parentIdExpr);
+                body.add("$L.sql($L).param($S, $L).update();\n", locals.jdbcClient(), deleteConst, "parentId",
+                        parentIdExpr);
             }
         }
 
-        void emitCascadePostDelete(CodeBlock.Builder body, RepositoryContext ctx, CascadePlan plan) {
+        void emitCascadePostDelete(CodeBlock.Builder body, RepositoryContext ctx, CascadePlan plan,
+                                   LocalNames locals) {
             for (CascadeStep step : plan.steps()) {
                 if (step.mode() != CascadeMode.CASCADE_DELETE
                         || !(step.prop() instanceof TypeDefinition.Prop.Association assoc)) {
@@ -694,9 +713,10 @@ final class WriteEmitter {
                 childSql.dialect(dialect);
                 String deleteSql = childSql.deleteById();
                 String deleteConst = ctx.registerConstant("CASCADE_DELETE_" + assoc.name().toUpperCase(), deleteSql);
-                body.add("if ($L != null) {\n", "childId_" + assoc.name())
-                        .add("    jdbcClient.sql($L).param($S, $L).update();\n",
-                                deleteConst, "id", "childId_" + assoc.name())
+                String childIdVar = locals.name("childId_" + assoc.name());
+                body.add("if ($L != null) {\n", childIdVar)
+                        .add("    $L.sql($L).param($S, $L).update();\n",
+                                locals.jdbcClient(), deleteConst, "id", childIdVar)
                         .add("}\n");
             }
         }

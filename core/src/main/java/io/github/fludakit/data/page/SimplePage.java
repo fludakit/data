@@ -10,11 +10,13 @@ import java.util.NoSuchElementException;
 public final class SimplePage<T> implements Page<T> {
     private final PageRequest pageRequest;
     private final List<T> content;
+    private final boolean hasNext;
     private final long totalElements;
 
-    public SimplePage(PageRequest pageRequest, List<T> content, long totalElements) {
+    public SimplePage(PageRequest pageRequest, List<T> content, boolean hasNext, long totalElements) {
         this.pageRequest = pageRequest;
         this.content = content;
+        this.hasNext = hasNext;
         this.totalElements = totalElements;
     }
 
@@ -23,9 +25,14 @@ public final class SimplePage<T> implements Page<T> {
     @Override public int numberOfElements() { return content.size(); }
     @Override public boolean hasNext() {
         if (pageRequest.mode() != PageRequest.Mode.OFFSET) return content.size() == pageRequest.size();
+        // requestTotal(): the real COUNT total is known, so hasNext is derived from it, not re-derived
+        // from content.size() == pageRequest.size() (a "full page" heuristic that is wrong on the true
+        // last page when it happens to be exactly full). Without a total, hasNext is the caller's own
+        // stored flag, computed from an overfetched (size + 1) row that was trimmed off before this
+        // page was built — see OffsetPageEmitter.
         return pageRequest.requestTotal()
                 ? pageRequest.page() * (long) pageRequest.size() < totalElements
-                : content.size() == pageRequest.size();
+                : hasNext;
     }
     @Override public boolean hasPrevious() {
         return pageRequest.mode() == PageRequest.Mode.OFFSET && pageRequest.page() > 1;

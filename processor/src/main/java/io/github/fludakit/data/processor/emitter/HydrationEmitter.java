@@ -80,7 +80,7 @@ final class HydrationEmitter {
             }
         }
 
-        builder.addCode(ExceptionTranslation.wrap(body.build()));
+        builder.addCode(ExceptionTranslation.wrap(body.build(), "e"));
         return builder.build();
     }
 
@@ -106,7 +106,7 @@ final class HydrationEmitter {
         body.add("    hydrate(entity);\n");
         body.add("}");
 
-        builder.addCode(ExceptionTranslation.wrap(body.build()));
+        builder.addCode(ExceptionTranslation.wrap(body.build(), "e"));
         return builder.build();
     }
 
@@ -173,7 +173,7 @@ final class HydrationEmitter {
         body.add("    .list();\n");
         body.add("entity.$L(items);", setterName);
 
-        builder.addCode(ExceptionTranslation.wrap(body.build()));
+        builder.addCode(ExceptionTranslation.wrap(body.build(), "e"));
         return builder.build();
     }
 
@@ -225,7 +225,7 @@ final class HydrationEmitter {
         }
         body.add("entity.$L(items);", setterName);
 
-        builder.addCode(ExceptionTranslation.wrap(body.build()));
+        builder.addCode(ExceptionTranslation.wrap(body.build(), "e"));
         return builder.build();
     }
 
@@ -271,7 +271,7 @@ final class HydrationEmitter {
         body.add("    entity.$L(full);\n", setter);
         body.add("}");
 
-        builder.addCode(ExceptionTranslation.wrap(body.build()));
+        builder.addCode(ExceptionTranslation.wrap(body.build(), "e"));
         return builder.build();
     }
 

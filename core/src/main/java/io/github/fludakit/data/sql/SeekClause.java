@@ -1,5 +1,7 @@
 package io.github.fludakit.data.sql;
 
+import io.github.fludakit.data.query.Window;
+
 import java.util.List;
 import java.util.Objects;
 
@@ -8,7 +10,8 @@ import java.util.Objects;
  * {@code CURSOR_PREVIOUS} page relative to the last row of the previous one.
  *
  * <p>Expanded over PRE-RENDERED sort terms as
- * {@code (t0 > :cursor0) OR (t0 = :cursor0 AND t1 > :cursor1) OR ...}.</p>
+ * {@code (t0 > :cursor0) OR (t0 = :cursor0 AND t1 > :cursor1) OR ...}, each key bound under its
+ * {@link Window.ParameterNames#cursor(int) cursor name}.</p>
  *
  * <p>Two rules are load-bearing and both are easy to get wrong:</p>
  * <ul>
@@ -34,12 +37,15 @@ public final class SeekClause {
      * @param terms     the rendered sort terms, in cursor-key order
      * @param ascending the sort direction of each key
      * @param forward   {@code true} for {@code CURSOR_NEXT}, {@code false} for {@code CURSOR_PREVIOUS}
-     * @return the parenthesised predicate, binding {@code :cursor0 .. :cursorN-1}
+     * @param names     the bind names of the method's window, which name each key
+     * @return the parenthesised predicate, binding {@code names.cursor(0) .. names.cursor(N-1)}
      * @throws IllegalArgumentException when no key is supplied, or the direction list does not match
      */
-    public static String render(List<String> terms, List<Boolean> ascending, boolean forward) {
+    public static String render(List<String> terms, List<Boolean> ascending, boolean forward,
+                                Window.ParameterNames names) {
         Objects.requireNonNull(terms, "terms");
         Objects.requireNonNull(ascending, "ascending");
+        Objects.requireNonNull(names, "names");
         if (terms.isEmpty()) {
             throw new IllegalArgumentException("seek clause requires at least one cursor key");
         }
@@ -57,15 +63,16 @@ public final class SeekClause {
                 if (j > 0) {
                     sb.append(" AND ");
                 }
-                sb.append(comparison(terms.get(j), j, i, ascending.get(j), forward));
+                sb.append(comparison(terms.get(j), j, i, ascending.get(j), forward, names));
             }
             sb.append(')');
         }
         return sb.append(')').toString();
     }
 
-    private static String comparison(String term, int index, int last, boolean ascending, boolean forward) {
-        String param = ":cursor" + index;
+    private static String comparison(String term, int index, int last, boolean ascending, boolean forward,
+                                     Window.ParameterNames names) {
+        String param = ":" + names.cursor(index);
         if (index < last) {
             return "(" + term + " = " + param + " OR (" + term + " IS NULL AND " + param + " IS NULL))";
         }

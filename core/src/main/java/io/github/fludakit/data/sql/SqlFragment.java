@@ -34,8 +34,11 @@ public sealed interface SqlFragment permits SqlFragment.Query, SqlFragment.Opaqu
     }
 
     /**
-     * A structured {@code SELECT} or {@code DELETE}: projection, joins, where, order, and optional
-     * limit.
+     * A structured {@code SELECT} or {@code DELETE}: projection, joins, where, order, and an optional row
+     * window.
+     *
+     * @param limit  the row cap, an integer literal or a {@code :name} bind; {@code null} for none
+     * @param offset the rows skipped before the cap, likewise; {@code null} for none. Needs a {@code limit}.
      */
     record Query(
             String keyword,
@@ -46,7 +49,8 @@ public sealed interface SqlFragment permits SqlFragment.Query, SqlFragment.Opaqu
             List<Conjunct> where,
             List<String> groupBy,
             List<String> orderBy,
-            Integer limit
+            String limit,
+            String offset
     ) implements SqlFragment {
 
         public Query {
@@ -57,6 +61,9 @@ public sealed interface SqlFragment permits SqlFragment.Query, SqlFragment.Opaqu
             where = List.copyOf(where);
             groupBy = List.copyOf(groupBy);
             orderBy = List.copyOf(orderBy);
+            if (offset != null && limit == null) {
+                throw new IllegalArgumentException("an OFFSET needs a LIMIT");
+            }
         }
 
         /** Starts a mutable builder for compiler assembly. */
@@ -79,8 +86,26 @@ public sealed interface SqlFragment permits SqlFragment.Query, SqlFragment.Opaqu
             appendWhere(sb, where);
             appendGroupBy(sb);
             appendOrderBy(sb, orderBy);
-            appendPagination(sb, dialect, limit);
+            appendPagination(sb, dialect, limit, offset);
             return sb.toString();
+        }
+
+        /**
+         * This query with {@code conjunct} ANDed onto its WHERE. AND binds tighter than OR, so a WHERE that joins
+         * any of its conjuncts with OR first becomes one parenthesised conjunct: {@code a OR b} and {@code c} give
+         * {@code (a OR b) AND c}. An AND-only WHERE is extended as it is: {@code a AND b AND c}.
+         */
+        public Query and(String conjunct) {
+            List<Conjunct> conjuncts = new ArrayList<>();
+            if (where.stream().skip(1).anyMatch(Conjunct::orJoined)) {
+                StringBuilder group = new StringBuilder("(");
+                appendConjuncts(group, where);
+                conjuncts.add(new Conjunct(group.append(')').toString(), false));
+            } else {
+                conjuncts.addAll(where);
+            }
+            conjuncts.add(new Conjunct(conjunct, false));
+            return new Query(keyword, distinct, projection, table, joins, conjuncts, groupBy, orderBy, limit, offset);
         }
 
         private void appendFrom(StringBuilder sql, SqlDialect dialect) {
@@ -104,7 +129,8 @@ public sealed interface SqlFragment permits SqlFragment.Query, SqlFragment.Opaqu
             private final List<Conjunct> where = new ArrayList<>();
             private final List<String> groupBy = new ArrayList<>();
             private final List<String> orderBy = new ArrayList<>();
-            private Integer limit;
+            private String limit;
+            private String offset;
 
             public Builder keyword(String keyword) {
                 this.keyword = Objects.requireNonNull(keyword, "keyword");
@@ -162,8 +188,15 @@ public sealed interface SqlFragment permits SqlFragment.Query, SqlFragment.Opaqu
                 return this;
             }
 
-            public Builder limit(Integer limit) {
+            /** The row cap: an integer literal or a {@code :name} bind; {@code null} for none. */
+            public Builder limit(String limit) {
                 this.limit = limit;
+                return this;
+            }
+
+            /** The rows skipped before the cap: an integer literal or a {@code :name} bind; {@code null} for none. */
+            public Builder offset(String offset) {
+                this.offset = offset;
                 return this;
             }
 
@@ -176,7 +209,7 @@ public sealed interface SqlFragment permits SqlFragment.Query, SqlFragment.Opaqu
                         .toList();
                 return new Query(keyword, distinct, projection, table,
                         joined, List.copyOf(where), List.copyOf(groupBy),
-                        List.copyOf(orderBy), limit);
+                        List.copyOf(orderBy), limit, offset);
             }
         }
     }
@@ -236,6 +269,11 @@ public sealed interface SqlFragment permits SqlFragment.Query, SqlFragment.Opaqu
             return;
         }
         sql.append(" WHERE ");
+        appendConjuncts(sql, where);
+    }
+
+    /** {@code where} joined by each conjunct's own connector, ungrouped. */
+    private static void appendConjuncts(StringBuilder sql, List<Conjunct> where) {
         for (int i = 0; i < where.size(); i++) {
             if (i > 0) {
                 sql.append(where.get(i).orJoined() ? " OR " : " AND ");
@@ -251,9 +289,11 @@ public sealed interface SqlFragment permits SqlFragment.Query, SqlFragment.Opaqu
         sql.append(" ORDER BY ").append(String.join(", ", orderBy));
     }
 
-    private static void appendPagination(StringBuilder sql, SqlDialect dialect, Integer limit) {
-        if (limit != null && limit > 0) {
-            sql.append(dialect.limitClause(Integer.toString(limit)));
+    private static void appendPagination(StringBuilder sql, SqlDialect dialect, String limit, String offset) {
+        if (offset != null) {
+            sql.append(dialect.limitOffsetClause(limit, offset));
+        } else if (limit != null) {
+            sql.append(dialect.limitClause(limit));
         }
     }
 }

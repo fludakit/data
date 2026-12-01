@@ -121,6 +121,29 @@ class CustomerRepositoryTest {
     }
 
     @Test
+    void cursoredPageOverOrCriteriaPagesThroughExactlyTheMatchingRows() {
+        // AND binds tighter than OR: the seek used to be appended as "name = ? OR email = ? AND (seek)", so it
+        // narrowed the email condition only and the second page returned both Anas again instead of Dee.
+        Customer ana = customers.insert(customer("Ana", "ana@example.com"));
+        customers.insert(customer("Bob", "bob@example.com"));
+        Customer anaToo = customers.insert(customer("Ana", "ana2@example.com"));
+        customers.insert(customer("Cy", "cy@example.com"));
+        Customer dee = customers.insert(customer("Dee", "dee@example.com"));
+        customers.insert(customer("Eve", "eve@example.com"));
+
+        CursoredPage<Customer> first = customers.findByNameOrEmailOrderByIdAsc("Ana", "dee@example.com",
+                PageRequest.ofSize(2));
+        assertThat(first.content()).extracting(Customer::getId).containsExactly(ana.getId(), anaToo.getId());
+        assertThat(first.totalElements()).isEqualTo(3);
+        assertThat(first.hasNext()).isTrue();
+
+        CursoredPage<Customer> second = customers.findByNameOrEmailOrderByIdAsc("Ana", "dee@example.com",
+                first.nextPageRequest());
+        assertThat(second.content()).extracting(Customer::getId).containsExactly(dee.getId());
+        assertThat(second.hasNext()).isFalse();
+    }
+
+    @Test
     void exposesTheInjectedJdbcClientThroughADeclaredAccessor() {
         // CustomerRepository declares `JdbcClient getJdbcClient();` like any other method, and the
         // generated CustomerRepositoryImpl answers it with the client its own generated methods run

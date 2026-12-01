@@ -3,6 +3,8 @@ package io.github.fludakit.data.it.profile;
 import io.github.fludakit.data.it.DataSourceProducer;
 
 import jakarta.data.Order;
+import jakarta.data.Sort;
+import jakarta.data.page.CursoredPage;
 import jakarta.data.page.Page;
 import jakarta.data.page.PageRequest;
 import jakarta.inject.Inject;
@@ -192,6 +194,146 @@ class ProfileCvTest {
                 .extracting(p -> p.getWorkHistory().stream().map(WorkExperience::getYearStart)
                         .min(Integer::compareTo).orElseThrow())
                 .containsExactly(1842, 1952);
+    }
+
+    @Test
+    void cursoredPageOverTwoToManySortsWalksEveryProfileOnce() {
+        // Keyed by MIN(education.institution) ASC, then MAX(contacts.kind) DESC, then the id: Dee (Bristol), Bea
+        // (Cambridge over Oxford; PHONE over EMAIL), Ada and Cy (Cambridge, EMAIL; by id), Eve (Durham). The
+        // contacts key used to be a subquery outside the derived table, where profiles is not in scope, so the
+        // first page already failed. Size 2 crosses the boundaries on the contacts key and on the institution;
+        // size 3 crosses the tie on both keys, broken by the id.
+        Profile ada = profiles.save(cv("Ada", List.of("Cambridge"), List.of("EMAIL")));
+        Profile bea = profiles.save(cv("Bea", List.of("Oxford", "Cambridge"), List.of("EMAIL", "PHONE")));
+        Profile cy = profiles.save(cv("Cy", List.of("Cambridge"), List.of("EMAIL")));
+        Profile dee = profiles.save(cv("Dee", List.of("Bristol"), List.of("EMAIL")));
+        Profile eve = profiles.save(cv("Eve", List.of("Durham"), List.of("PHONE", "FAX")));
+
+        CursoredPage<Profile> first = profiles.byInstitutionThenContactKind(PageRequest.ofSize(2));
+        assertThat(first.content()).extracting(Profile::getId).containsExactly(dee.getId(), bea.getId());
+        assertThat(first.totalElements()).isEqualTo(5);
+        CursoredPage<Profile> second = profiles.byInstitutionThenContactKind(first.nextPageRequest());
+        assertThat(second.content()).extracting(Profile::getId).containsExactly(ada.getId(), cy.getId());
+        CursoredPage<Profile> third = profiles.byInstitutionThenContactKind(second.nextPageRequest());
+        assertThat(third.content()).extracting(Profile::getId).containsExactly(eve.getId());
+        assertThat(third.hasNext()).isFalse();
+
+        CursoredPage<Profile> firstOfThree = profiles.byInstitutionThenContactKind(PageRequest.ofSize(3));
+        assertThat(firstOfThree.content()).extracting(Profile::getId)
+                .containsExactly(dee.getId(), bea.getId(), ada.getId());
+        CursoredPage<Profile> secondOfThree = profiles.byInstitutionThenContactKind(firstOfThree.nextPageRequest());
+        assertThat(secondOfThree.content()).extracting(Profile::getId).containsExactly(cy.getId(), eve.getId());
+        assertThat(secondOfThree.hasNext()).isFalse();
+    }
+
+    @Test
+    void cursoredPageOverACamelCaseToManySortReadsTheMappedColumn() {
+        // Keyed by MIN(work_experiences.year_start), then the id: Dee (1830, though she also started in 1990), Ada
+        // and Cy (1842, Ada also in 1850; by id), Eve (1875), Bea (1900). The key used to name the Java property,
+        // "yearStart", which work_experiences has no column for, so the first page already failed. Size 2 crosses
+        // the tie on 1842, broken by the id.
+        Company acme = companies.save(new Company("Acme", "industry"));
+        Profile ada = profiles.save(career("Ada", acme, 1850, 1842));
+        Profile bea = profiles.save(career("Bea", acme, 1900));
+        Profile cy = profiles.save(career("Cy", acme, 1842));
+        Profile dee = profiles.save(career("Dee", acme, 1990, 1830));
+        Profile eve = profiles.save(career("Eve", acme, 1875));
+
+        CursoredPage<Profile> first = profiles.byEarliestStart(PageRequest.ofSize(2));
+        assertThat(first.content()).extracting(Profile::getId).containsExactly(dee.getId(), ada.getId());
+        assertThat(first.totalElements()).isEqualTo(5);
+        CursoredPage<Profile> second = profiles.byEarliestStart(first.nextPageRequest());
+        assertThat(second.content()).extracting(Profile::getId).containsExactly(cy.getId(), eve.getId());
+        CursoredPage<Profile> third = profiles.byEarliestStart(second.nextPageRequest());
+        assertThat(third.content()).extracting(Profile::getId).containsExactly(bea.getId());
+        assertThat(third.hasNext()).isFalse();
+    }
+
+    @Test
+    void cursoredPageOverACamelCaseLocalSortReadsTheMappedColumn() {
+        // Keyed by full_name ASC: Ada, Bea, Cy, Dee, Eve, already unique so no id tie-breaker is needed. The
+        // key used to be the raw property path "fullName", which the profiles table has no column for, so the
+        // first page already failed with a column-not-found SQL error.
+        Profile ada = profiles.save(profile("Ada", "London"));
+        Profile bea = profiles.save(profile("Bea", "Paris"));
+        Profile cy = profiles.save(profile("Cy", "Berlin"));
+        Profile dee = profiles.save(profile("Dee", "Madrid"));
+        Profile eve = profiles.save(profile("Eve", "Rome"));
+
+        CursoredPage<Profile> first = profiles.byFullName(PageRequest.ofSize(2));
+        assertThat(first.content()).extracting(Profile::getId).containsExactly(ada.getId(), bea.getId());
+        assertThat(first.totalElements()).isEqualTo(5);
+        CursoredPage<Profile> second = profiles.byFullName(first.nextPageRequest());
+        assertThat(second.content()).extracting(Profile::getId).containsExactly(cy.getId(), dee.getId());
+        CursoredPage<Profile> third = profiles.byFullName(second.nextPageRequest());
+        assertThat(third.content()).extracting(Profile::getId).containsExactly(eve.getId());
+        assertThat(third.hasNext()).isFalse();
+    }
+
+    @Test
+    void cursoredPageOverContactKindOnlyAdvancesPastPageOneWithoutRepeating() {
+        // Keyed by MIN(contact_points.kind) ASC, then the id: Ada and Bea share MIN "EMAIL" (tied, broken by id),
+        // Cy is "FAX", Dee is "PHONE". contacts is an element collection with no entity-collection sort in this
+        // finder, so the SQL key is a correlated subquery and the Java key is read back from the hydrated contacts
+        // list. Before the fix, nothing hydrated it, so every row's key was null and page two repeated page one
+        // instead of advancing to Cy and Dee (":cursor0 IS NULL" doubles as "first page").
+        Profile ada = profiles.save(cv("Ada", List.of(), List.of("EMAIL")));
+        Profile bea = profiles.save(cv("Bea", List.of(), List.of("PHONE", "EMAIL")));
+        Profile cy = profiles.save(cv("Cy", List.of(), List.of("FAX")));
+        Profile dee = profiles.save(cv("Dee", List.of(), List.of("PHONE")));
+
+        CursoredPage<Profile> first = profiles.byContactKind(PageRequest.ofSize(2));
+        assertThat(first.content()).extracting(Profile::getId).containsExactly(ada.getId(), bea.getId());
+        assertThat(first.totalElements()).isEqualTo(4);
+
+        CursoredPage<Profile> second = profiles.byContactKind(first.nextPageRequest());
+        assertThat(second.content()).extracting(Profile::getId).containsExactly(cy.getId(), dee.getId());
+        assertThat(second.hasNext()).isFalse();
+        assertThat(second.content()).doesNotContainAnyElementsOf(first.content());
+    }
+
+    @Test
+    void offsetPageWithoutRequestedTotalReportsHasNextCorrectlyOnAFullLastPage() {
+        // requestTotal(false): hasNext() cannot fall back on the COUNT total, so it must come from an
+        // overfetched extra row, not from "content.size() == pageRequest.size()" — the same heuristic
+        // bug as the cursor one, exposed here whenever the true last page happens to be exactly full.
+        profiles.save(profile("Ada", "London"));
+        profiles.save(profile("Bea", "Paris"));
+        profiles.save(profile("Cy", "Berlin"));
+        profiles.save(profile("Dee", "Madrid"));
+
+        Order<Profile> byFullName = Order.by(Sort.asc("fullName"));
+        Page<Profile> first = profiles.findAll(PageRequest.ofPage(1, 2, false), byFullName);
+        assertThat(first.content()).extracting(Profile::getFullName).containsExactly("Ada", "Bea");
+        assertThat(first.hasTotals()).isFalse();
+        assertThat(first.hasNext()).isTrue();
+
+        Page<Profile> second = profiles.findAll(PageRequest.ofPage(2, 2, false), byFullName);
+        assertThat(second.content()).extracting(Profile::getFullName).containsExactly("Cy", "Dee");
+        assertThat(second.hasNext()).isFalse();
+    }
+
+    /** A profile with one education per institution and one contact point per kind. */
+    private static Profile cv(String fullName, List<String> institutions, List<String> contactKinds) {
+        Profile p = new Profile();
+        p.setFullName(fullName);
+        for (String institution : institutions) {
+            p.getEducation().add(new Education(institution, 1840));
+        }
+        for (String kind : contactKinds) {
+            p.getContacts().add(new ContactPoint(kind, kind.toLowerCase() + "@example.com"));
+        }
+        return p;
+    }
+
+    /** A profile with one work experience at {@code company} per start year, each ending a year later. */
+    private static Profile career(String fullName, Company company, int... yearStarts) {
+        Profile p = new Profile();
+        p.setFullName(fullName);
+        for (int yearStart : yearStarts) {
+            p.getWorkHistory().add(new WorkExperience(company, yearStart, yearStart + 1));
+        }
+        return p;
     }
 
     private static Profile profile(String fullName, String city) {

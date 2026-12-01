@@ -180,6 +180,10 @@ final class RepositoryScanner {
             // element and only that method is skipped (AGENTS.md "Fail early, per method").
             MethodContext methodCtx;
             try {
+                // At most one row window per method; a rejected method has been reported on itself.
+                if (rejectsPagingParameters(method)) {
+                    continue;
+                }
                 // Handle @Query-annotated methods
                 if (method.getAnnotation(Query.class) != null) {
                     MethodContext queryCtx = resolveQueryMethod(method);
@@ -267,6 +271,10 @@ final class RepositoryScanner {
                                                   Operation operation, TypeDefinition entityMapping) {
         boolean lifecycleEntityDelete = operation == Operation.DELETE
                 && isLifecycleEntityParameter(method, entityMapping);
+        // A Limit or PageRequest parameter pages a result; DELETE returns none to cap or skip.
+        if (operation == Operation.DELETE && rejectsWindowOnOperation(method, operation.name())) {
+            return null;
+        }
 
         // SAVE/INSERT/UPDATE always take the entity (or collection). DELETE does when the
         // first parameter is the entity; otherwise it is a parameter-based automatic query (#51).
@@ -340,6 +348,10 @@ final class RepositoryScanner {
     private MethodContext resolveBuiltInCrudMethod(ExecutableElement method, String methodName,
                                                     Operation operation, TypeDefinition entityMapping) {
         ResultKind resultKind = resolveResultKind(method, operation);
+        // A Limit or PageRequest parameter pages a result; DELETE returns none to cap or skip.
+        if (operation == Operation.DELETE && rejectsWindowOnOperation(method, operation.name())) {
+            return null;
+        }
 
         // Create predicates based on method name
         List<Predicate> predicates = switch (methodName) {
@@ -363,14 +375,20 @@ final class RepositoryScanner {
                                             ParsedMethodName parsed, TypeDefinition entityMapping) {
         // First<n> is a static limit: a Limit or PageRequest parameter would be a second row window,
         // and Jakarta Data requires the combination to be rejected rather than one of them to win.
-        String pagingParameter = parsed.limit() > 0 ? pagingParameterType(method) : null;
-        if (pagingParameter != null) {
+        List<String> pagingParameters = parsed.limit() > 0 ? pagingParameterTypes(method) : List.of();
+        if (!pagingParameters.isEmpty()) {
+            String pagingParameter = pagingParameters.getFirst();
             diagnostics.error("Method " + methodName + " combines the First keyword with a " + pagingParameter
                     + " parameter, which Jakarta Data does not allow: First is already a static limit. Remove"
                     + " First or the " + pagingParameter + " parameter.", method);
             return null;
         }
         Operation operation = QbnResolver.operationFromAction(parsed.action());
+        // A Limit or PageRequest parameter pages a result; COUNT/EXISTS/DELETE return none to cap or skip.
+        if ((operation == Operation.COUNT || operation == Operation.EXISTS || operation == Operation.DELETE)
+                && rejectsWindowOnOperation(method, operation.name())) {
+            return null;
+        }
         ResultKind resultKind = resolveResultKind(method, operation);
         boolean distinct = parsed.distinct();
 
@@ -570,6 +588,11 @@ final class RepositoryScanner {
 
         String sql = query.value();
         String methodName = method.getSimpleName().toString();
+        // A Limit or PageRequest parameter pages a result; native SQL is already complete, with no LIMIT
+        // or OFFSET the processor can splice in, so no window to cap or skip.
+        if (rejectsWindowOnOperation(method, "a native @Query")) {
+            return null;
+        }
 
         Operation operation = sql.trim().toUpperCase().startsWith("DELETE") ? Operation.DELETE : Operation.FIND;
         ResultKind resultKind = resolveResultKind(method, operation);
@@ -630,7 +653,7 @@ final class RepositoryScanner {
 
     /**
      * The row window: a {@code PageRequest} or {@code Limit} parameter, else the static {@code firstLimit}
-     * cap ({@code 0} for none). A method combining the two is rejected before this is reached.
+     * cap ({@code 0} for none). A method combining any two of them is rejected before this is reached.
      */
     private Window resolveWindow(ExecutableElement method, ResultKind resultKind, int firstLimit) {
         List<? extends VariableElement> params = method.getParameters();
@@ -641,22 +664,71 @@ final class RepositoryScanner {
                         ? new Window.Cursor(i)
                         : new Window.Offset(i);
             }
-            if ("jakarta.data.Limit".equals(paramFqn)) {
+            if (LIMIT.equals(paramFqn)) {
                 return new Window.Limit(i);
             }
         }
         return new Window.None(new LimitSpec(firstLimit, 0));
     }
 
-    /** {@code "PageRequest"} or {@code "Limit"} for the first such parameter of {@code method}, else {@code null}. */
-    private String pagingParameterType(ExecutableElement method) {
+    /** {@code "PageRequest"} or {@code "Limit"} for each such parameter of {@code method}, in declaration order. */
+    private List<String> pagingParameterTypes(ExecutableElement method) {
+        List<String> pagingTypes = new ArrayList<>();
         for (VariableElement param : method.getParameters()) {
             String paramFqn = erasureFqn(types, param.asType());
             if (PAGE_REQUEST.equals(paramFqn) || LIMIT.equals(paramFqn)) {
-                return paramFqn.substring(paramFqn.lastIndexOf('.') + 1);
+                pagingTypes.add(paramFqn.substring(paramFqn.lastIndexOf('.') + 1));
             }
         }
-        return null;
+        return pagingTypes;
+    }
+
+    /**
+     * Reports, on the method, more than one row window parameter: two {@code Limit}, two {@code PageRequest},
+     * or a {@code Limit} with a {@code PageRequest}. Jakarta Data requires these to be rejected rather than
+     * one of them to win.
+     *
+     * @return whether the method was rejected
+     */
+    private boolean rejectsPagingParameters(ExecutableElement method) {
+        List<String> pagingTypes = pagingParameterTypes(method);
+        if (pagingTypes.size() < 2) {
+            return false;
+        }
+        String methodName = method.getSimpleName().toString();
+        String pagingType = pagingTypes.getFirst();
+        if (pagingTypes.stream().allMatch(pagingType::equals)) {
+            diagnostics.error("Method " + methodName + " declares " + pagingTypes.size() + " " + pagingType
+                    + " parameters, which Jakarta Data does not allow: a method has at most one. Remove all but"
+                    + " one " + pagingType + " parameter.", method);
+        } else {
+            diagnostics.error("Method " + methodName + " combines a Limit parameter with a PageRequest parameter,"
+                    + " which Jakarta Data does not allow: both set the row window. Remove the Limit or the"
+                    + " PageRequest parameter.", method);
+        }
+        return true;
+    }
+
+    /**
+     * Reports, on the method, a {@code Limit} or {@code PageRequest} parameter on an operation that returns
+     * no rows to cap or skip — {@code COUNT}, {@code EXISTS}, {@code DELETE}, or a native {@code @Query}.
+     * The parameter used to compile and then be silently dropped: never bound, never rendered.
+     *
+     * @param opLabel the operation as it reads in the message: {@code "COUNT"}, {@code "EXISTS"},
+     *        {@code "DELETE"}, or {@code "a native @Query"}
+     * @return whether the method was rejected
+     */
+    private boolean rejectsWindowOnOperation(ExecutableElement method, String opLabel) {
+        List<String> pagingTypes = pagingParameterTypes(method);
+        if (pagingTypes.isEmpty()) {
+            return false;
+        }
+        String methodName = method.getSimpleName().toString();
+        String pagingType = pagingTypes.getFirst();
+        diagnostics.error("Method " + methodName + " declares a " + pagingType + " parameter, which is only"
+                + " meaningful for a method that returns a result to page (find); " + opLabel + " does not page"
+                + " results. Remove the " + pagingType + " parameter.", method);
+        return true;
     }
 
     // ── Utility methods ──────────────────────────────────────────────────

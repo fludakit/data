@@ -78,27 +78,28 @@ final class LifecycleEmitter {
             return null;
         }
 
+        LocalNames locals = LocalNames.of(method);
         if (op == Operation.SAVE) {
-            return emitBatch(ctx, method, BatchOp.SAVE);
+            return emitBatch(ctx, method, BatchOp.SAVE, locals);
         }
         if (op == Operation.INSERT) {
-            return emitBatch(ctx, method, BatchOp.INSERT);
+            return emitBatch(ctx, method, BatchOp.INSERT, locals);
         }
         if (op == Operation.UPDATE) {
-            return emitBatch(ctx, method, BatchOp.UPDATE);
+            return emitBatch(ctx, method, BatchOp.UPDATE, locals);
         }
         if (op == Operation.DELETE) {
             if ("deleteByIds".equals(name)) {
-                return emitDeleteByIds(ctx, method);
+                return emitDeleteByIds(ctx, method, locals);
             }
-            return emitDeleteAll(ctx, method);
+            return emitDeleteAll(ctx, method, locals);
         }
         return null;
     }
 
     // ── batch lifecycle (saveAll/insertAll/updateAll) ────────────────────
 
-    private MethodSpec emitBatch(RepositoryContext ctx, MethodContext method, BatchOp op) {
+    private MethodSpec emitBatch(RepositoryContext ctx, MethodContext method, BatchOp op, LocalNames locals) {
         MethodSpec.Builder builder = MethodOverrides.resolveOverride(method.method(), resolveTypeFor(method.method()), types, ClassName.bestGuess(ctx.entity().typeName()));
         ClassName entityClass = ClassName.bestGuess(ctx.entity().typeName());
         // Extract the collection parameter name from the method signature
@@ -109,15 +110,17 @@ final class LifecycleEmitter {
         TypeName listTypeArg = resolveListTypeArg(method, entityClass);
         TypeName arrayListType = ParameterizedTypeName.get(ClassName.get(ArrayList.class), listTypeArg);
 
+        String resultVar = locals.name("result");
+        String entityVar = locals.name("entity");
         CodeBlock.Builder body = CodeBlock.builder();
-        body.add("$T result = new $T();\n", List.class, arrayListType);
-        body.add("for ($T entity : $L) {\n", listTypeArg, collectionVar);
-        body.add("    $L(entity);\n", op.methodName());
-        body.add("    result.add(entity);\n");
+        body.add("$T $L = new $T();\n", List.class, resultVar, arrayListType);
+        body.add("for ($T $L : $L) {\n", listTypeArg, entityVar, collectionVar);
+        body.add("    $L($L);\n", op.methodName(), entityVar);
+        body.add("    $L.add($L);\n", resultVar, entityVar);
         body.add("}\n");
-        body.add("return result;");
+        body.add("return $L;", resultVar);
 
-        builder.addCode(ExceptionTranslation.wrap(body.build()));
+        builder.addCode(ExceptionTranslation.wrap(body.build(), locals.name("e")));
         return builder.build();
     }
 
@@ -137,34 +140,39 @@ final class LifecycleEmitter {
 
     // ── deleteAll(Iterable<E>) ───────────────────────────────────────────
 
-    private MethodSpec emitDeleteAll(RepositoryContext ctx, MethodContext method) {
+    private MethodSpec emitDeleteAll(RepositoryContext ctx, MethodContext method, LocalNames locals) {
         MethodSpec.Builder builder = MethodOverrides.resolveOverride(method.method(), resolveTypeFor(method.method()), types, ClassName.bestGuess(ctx.entity().typeName()));
         ClassName entityClass = ClassName.bestGuess(ctx.entity().typeName());
         String collectionVar = method.parameters().isEmpty() ? "entities" 
                 : method.parameters().getFirst().getSimpleName().toString();
 
+        String entityVar = locals.name("entity");
         CodeBlock.Builder body = CodeBlock.builder();
-        body.add("for ($T entity : $L) {\n", entityClass, collectionVar);
-        body.add("    deleteById(entity.getId());\n");
+        body.add("for ($T $L : $L) {\n", entityClass, entityVar, collectionVar);
+        body.add("    deleteById($L.getId());\n", entityVar);
         body.add("}");
 
-        builder.addCode(ExceptionTranslation.wrap(body.build()));
+        builder.addCode(ExceptionTranslation.wrap(body.build(), locals.name("e")));
         return builder.build();
     }
 
     // ── deleteByIds(Iterable<ID>) ────────────────────────────────────────
 
-    private MethodSpec emitDeleteByIds(RepositoryContext ctx, MethodContext method) {
+    private MethodSpec emitDeleteByIds(RepositoryContext ctx, MethodContext method, LocalNames locals) {
         MethodSpec.Builder builder = MethodOverrides.resolveOverride(method.method(), resolveTypeFor(method.method()), types, ClassName.bestGuess(ctx.entity().typeName()));
         String idTypeFqn = ctx.entity().id().javaType();
         ClassName idClass = ClassName.bestGuess(idTypeFqn);
+        // Iterates the method's own parameter, whatever its name
+        String idsVar = method.parameters().isEmpty() ? "ids"
+                : method.parameters().getFirst().getSimpleName().toString();
+        String idVar = locals.name("id");
 
         CodeBlock.Builder body = CodeBlock.builder();
-        body.add("for ($T id : ids) {\n", idClass);
-        body.add("    deleteById(id);\n");
+        body.add("for ($T $L : $L) {\n", idClass, idVar, idsVar);
+        body.add("    deleteById($L);\n", idVar);
         body.add("}");
 
-        builder.addCode(ExceptionTranslation.wrap(body.build()));
+        builder.addCode(ExceptionTranslation.wrap(body.build(), locals.name("e")));
         return builder.build();
     }
 

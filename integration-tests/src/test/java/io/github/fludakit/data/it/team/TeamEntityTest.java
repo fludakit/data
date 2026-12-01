@@ -180,6 +180,30 @@ class TeamEntityTest {
         assertThat(second.content()).extracting(Team::getName).containsExactly("Hawks");
     }
 
+    @Test
+    void cursorModeRelationSortWithACriterionWalksTheMatchingTeamsOnly() {
+        // A criterion together with the to-many sort: page 1 starts without a cursor, page 2 continues from its
+        // last MIN(player.name) + root-id key, and a team of another name never shows up, though its player would
+        // sort first. The seek used to follow the derived-table alias with AND and the criterion was dropped.
+        Team bravo = teams.save(team("Falcons"));
+        players.save(player("delta", bravo));
+        players.save(player("bravo", bravo));      // MIN = "bravo"
+        Team charlie = teams.save(team("Falcons"));
+        players.save(player("charlie", charlie));  // MIN = "charlie"
+        Team echo = teams.save(team("Falcons"));
+        players.save(player("echo", echo));        // MIN = "echo"
+        Team eagles = teams.save(team("Eagles"));
+        players.save(player("alpha", eagles));     // MIN = "alpha", but another name
+
+        CursoredPage<Team> first = teams.namedOrderedByPlayerName("Falcons", PageRequest.ofSize(2));
+        assertThat(first.content()).extracting(Team::getId).containsExactly(bravo.getId(), charlie.getId());
+        assertThat(first.totalElements()).isEqualTo(3);
+
+        CursoredPage<Team> second = teams.namedOrderedByPlayerName("Falcons", first.nextPageRequest());
+        assertThat(second.content()).extracting(Team::getId).containsExactly(echo.getId());
+        assertThat(second.hasNext()).isFalse();
+    }
+
     private static Team team(String name) {
         Team t = new Team();
         t.setName(name);

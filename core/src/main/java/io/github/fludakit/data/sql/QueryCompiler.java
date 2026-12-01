@@ -63,19 +63,29 @@ public final class QueryCompiler {
 
     // ------------------------------------------------------------------- criteria compilation
 
-    private static SqlFragment compileCriteria(QueryDefinition.Criteria model, TypeDefinition typeModel,
-                                               SqlDialect dialect, List<JoinEdge> extraEdges,
-                                               String extraProjection) {
+    private static SqlFragment.Query compileCriteria(QueryDefinition.Criteria model, TypeDefinition typeModel,
+                                                     SqlDialect dialect, List<JoinEdge> extraEdges,
+                                                     String extraProjection) {
         boolean deleteMode = model instanceof QueryDefinition.DeleteWhere;
         boolean countMode = model instanceof QueryDefinition.Count || model instanceof QueryDefinition.Exists;
         List<Predicate> predicates = model.predicates();
         List<SortSpec> sorts = List.of();
-        int limit = 0;
+        String limit = null;
+        String offset = null;
         if (model instanceof QueryDefinition.Read read) {
-            boolean bakeWindow = read.window() instanceof Window.None;
+            // A First<n> cap and a Limit parameter apply after the sort, so the static order is baked with them.
+            // A PageRequest window is not compiled here: its emitter compiles an unpaged shell and pages that.
+            boolean bakeWindow = read.window() instanceof Window.None || read.window() instanceof Window.Limit;
             boolean bakeOrder = bakeWindow && read.order() instanceof Order.Static;
             sorts = bakeOrder ? read.sorts() : List.of();
-            limit = bakeWindow ? ((Window.None) read.window()).limit().limit() : 0;
+            if (read.window() instanceof Window.None none && none.limit().limit() > 0) {
+                limit = Integer.toString(none.limit().limit());
+            } else if (read.window() instanceof Window.Limit) {
+                // Known only when the method runs: bound under the names the emitter binds the argument to
+                Window.ParameterNames names = Window.ParameterNames.of(read.paramBindings());
+                limit = ":" + names.limit();
+                offset = ":" + names.offset();
+            }
         }
 
         List<JoinEdge> joinEdges = new ArrayList<>(extraEdges);
@@ -131,10 +141,35 @@ public final class QueryCompiler {
         for (String term : orderBy) {
             fragment.orderBy(term);
         }
-        if (limit > 0) {
-            fragment.limit(limit);
+        return fragment.limit(limit).offset(offset).build();
+    }
+
+    /**
+     * Compiles {@code read}, an unordered and unpaged read, into the shell of a cursor-paged to-many sort: the root
+     * columns and {@code aggregates} (over {@code edge} joined as {@code joinAlias}, or correlated with the root
+     * row), the read's own joins and WHERE, grouped by the root columns. The criteria filter the root rows before
+     * the GROUP BY.
+     */
+    static SqlFragment.Query groupedShell(QueryDefinition.Read read, TypeDefinition typeModel, SqlDialect dialect,
+                                          JoinEdge edge, String joinAlias, String aggregates) {
+        // Seeding the joins with the edge qualifies the root columns and criteria, which the child may share
+        SqlFragment.Query compiled = compileCriteria(read, typeModel, dialect, List.of(edge), aggregates);
+        SqlFragment.Query.Builder shell = SqlFragment.Query.builder()
+                .table(typeModel.tableName())
+                .projection(compiled.projection())
+                .join(edge, joinAlias);
+        for (SqlFragment.Joined joined : compiled.joins()) {
+            if (!joined.edge().equals(edge)) {
+                shell.join(joined.edge(), joined.alias());
+            }
         }
-        return fragment.build();
+        for (SqlFragment.Conjunct conjunct : compiled.where()) {
+            shell.where(conjunct);
+        }
+        for (ColumnRef column : typeModel.columns()) {
+            shell.groupBy(SqlFragment.qualified(dialect, typeModel.tableName(), column.column()));
+        }
+        return shell.build();
     }
 
     private static List<SqlFragment.Conjunct> whereConjuncts(

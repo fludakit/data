@@ -6,10 +6,10 @@ import io.github.fludakit.data.metadata.JoinEdge;
 import io.github.fludakit.data.metadata.TypeDefinition;
 import io.github.fludakit.data.query.QueryDefinition;
 import io.github.fludakit.data.query.ResultKind;
+import io.github.fludakit.data.query.Window;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -55,7 +55,12 @@ public final class SqlBuilder {
 
     /** Compiles then renders a repository statement. */
     public String sql(QueryDefinition definition) {
-        return sql(QueryCompiler.compile(definition, requireTypeModel(), dialect));
+        return sql(fragment(definition));
+    }
+
+    /** Compiles a repository statement without rendering it, for a caller that splices more criteria onto it. */
+    public SqlFragment fragment(QueryDefinition definition) {
+        return QueryCompiler.compile(definition, requireTypeModel(), dialect);
     }
 
     /** Compiles with extra joins/projection, then renders. */
@@ -66,19 +71,27 @@ public final class SqlBuilder {
     // --------------------------------------------------------------- runtime splices
 
     /**
-     * Assembles a cursor-paged seek statement: shell + null-guarded seek + ORDER BY. No LIMIT —
-     * the caller splices that at runtime.
+     * Assembles a cursor-paged seek statement: shell + null-guarded seek + ORDER BY, binding the cursor keys
+     * under {@code names}. No LIMIT — the caller splices that at runtime. The seek is ANDed onto the shell's own
+     * criteria, grouped first when they are joined with OR ({@link SqlFragment.Query#and}), so a structured
+     * {@link SqlFragment.Query} shell is required. A seek over {@code aggregateExpressions} wraps the shell in a
+     * derived table and seeks in that table's own WHERE, since the aggregate aliases exist only outside the shell.
      */
-    public String pagedSeekStatement(String shell, boolean shellHasWhere, List<String> terms,
-                                     List<Boolean> ascending, boolean forward, List<String> orderByTerms,
-                                     List<String> aggregateExpressions, String rootTable) {
+    public String pagedSeekStatement(SqlFragment shell, List<String> terms, List<Boolean> ascending,
+                                     boolean forward, List<String> orderByTerms,
+                                     List<String> aggregateExpressions, String rootTable,
+                                     Window.ParameterNames names) {
         if (terms.isEmpty()) {
-            return shell + renderOrderBy(orderByTerms, ascending);
+            return shell.render(dialect) + renderOrderBy(orderByTerms, ascending);
         }
+        String guard = "(:" + names.cursor(0) + " IS NULL OR ";
         if (aggregateExpressions == null || aggregateExpressions.isEmpty()) {
-            return shell + (shellHasWhere ? " AND " : " WHERE ")
-                    + "(:cursor0 IS NULL OR " + SeekClause.render(terms, ascending, forward) + ")"
-                    + renderOrderBy(orderByTerms, ascending);
+            if (!(shell instanceof SqlFragment.Query query)) {
+                throw new IllegalArgumentException("a seek is ANDed onto the criteria of a structured shell, not "
+                        + shell);
+            }
+            String seek = guard + SeekClause.render(terms, ascending, forward, names) + ")";
+            return query.and(seek).render(dialect) + renderOrderBy(orderByTerms, ascending);
         }
         String innerAlias = "inner_";
         List<String> aliasedSeek = new java.util.ArrayList<>(terms.size());
@@ -95,9 +108,8 @@ public final class SqlBuilder {
                 aliasedOrderBy.add(repoint(orderByTerms.get(i), rootTable, innerAlias));
             }
         }
-        return "SELECT " + innerAlias + ".* FROM (" + shell + ") AS " + innerAlias
-                + (shellHasWhere ? " AND " : " WHERE ")
-                + "(:cursor0 IS NULL OR " + SeekClause.render(aliasedSeek, ascending, forward) + ")"
+        return "SELECT " + innerAlias + ".* FROM (" + shell.render(dialect) + ") AS " + innerAlias + " WHERE "
+                + guard + SeekClause.render(aliasedSeek, ascending, forward, names) + ")"
                 + renderOrderBy(aliasedOrderBy, ascending);
     }
 
@@ -175,11 +187,11 @@ public final class SqlBuilder {
     }
 
     /**
-     * The rendered shape of a cursor-paged to-many sort/projection: the base SELECT shell
-     * ({@code LEFT JOIN} child + {@code GROUP BY} root columns + {@code MIN}/{@code MAX} aggregates),
-     * the {@code ORDER BY} aliases, and the keyset seek terms (full aggregate expressions).
+     * The rendered shape of a cursor-paged to-many sort/projection: the base SELECT shell ({@code LEFT JOIN}
+     * child + the read's {@code WHERE} + {@code GROUP BY} root columns + one {@code MIN}/{@code MAX} aggregate per
+     * to-many sort), the {@code ORDER BY} aliases, and the keyset seek terms (full aggregate expressions).
      */
-    public record CursorProjection(String shell, List<String> orderByTerms, List<String> seekTerms) {
+    public record CursorProjection(SqlFragment.Query shell, List<String> orderByTerms, List<String> seekTerms) {
         public CursorProjection {
             Objects.requireNonNull(shell, "shell");
             orderByTerms = List.copyOf(orderByTerms);
@@ -188,32 +200,46 @@ public final class SqlBuilder {
     }
 
     /**
-     * Renders a cursor-paged to-many sort/projection. {@code sortColumns} maps child column suffix
-     * to sort direction in iteration order; each becomes {@code MIN(alias.col)} (ascending) or
-     * {@code MAX(alias.col)} (descending) aliased {@code agg_N}.
+     * One to-many sort key of a cursor-paged read: {@code column} of {@code childTable}, whose {@code fkColumn}
+     * refers to the root id, reduced to its {@code MIN} when {@code ascending} and to its {@code MAX} otherwise.
      */
-    public CursorProjection cursorSortProjection(
-            String childTable, String fkColumn, String joinAlias, Map<String, Boolean> sortColumns) {
+    public record ToManySort(String childTable, String fkColumn, String column, boolean ascending) {
+        public ToManySort {
+            Objects.requireNonNull(childTable, "childTable");
+            Objects.requireNonNull(fkColumn, "fkColumn");
+            Objects.requireNonNull(column, "column");
+        }
+    }
+
+    /**
+     * Renders a cursor-paged to-many sort/projection over the criteria of {@code read}, an unordered and unpaged
+     * read, joining {@code childTable} as {@code joinAlias}. Each of {@code sorts} becomes one column aliased
+     * {@code agg_N}, in order: a key of the joined child aggregates the joined rows, {@code MIN(alias.col)}
+     * (ascending) or {@code MAX(alias.col)} (descending); a key of any other child table is the same aggregate as a
+     * subquery correlated with the grouped root row. Either way the derived table around the shell exposes every
+     * key as an alias, so its seek and ORDER BY never name a table only the shell has in scope.
+     */
+    public CursorProjection cursorSortProjection(QueryDefinition.Read read, String childTable, String fkColumn,
+                                                 String joinAlias, List<ToManySort> sorts) {
         TypeDefinition typeModel = requireTypeModel();
-        String rootTable = dialect.quoteIdentifier(typeModel.tableName());
         String quotedAlias = dialect.quoteIdentifier(joinAlias);
 
-        SqlFragment.Query.Builder shell = SqlFragment.Query.builder().table(typeModel.tableName());
-        List<String> selectColumns = new ArrayList<>();
-        for (ColumnRef col : typeModel.columns()) {
-            String qualified = rootTable + "." + dialect.quoteIdentifier(col.column());
-            selectColumns.add(qualified);
-            shell.groupBy(qualified);
-        }
-
+        List<String> aggregates = new ArrayList<>();
         List<String> orderByTerms = new ArrayList<>();
         List<String> seekTerms = new ArrayList<>();
         int aggIndex = 0;
-        for (Map.Entry<String, Boolean> sort : sortColumns.entrySet()) {
-            String aggFunc = sort.getValue() ? "MIN" : "MAX";
-            String expr = aggFunc + "(" + quotedAlias + "." + dialect.quoteIdentifier(sort.getKey()) + ")";
+        for (ToManySort sort : sorts) {
+            String expr;
+            if (sort.childTable().equals(childTable) && sort.fkColumn().equals(fkColumn)) {
+                String aggFunc = sort.ascending() ? "MIN" : "MAX";
+                expr = aggFunc + "(" + quotedAlias + "." + dialect.quoteIdentifier(sort.column()) + ")";
+            } else {
+                // A second LEFT JOIN would multiply the joined rows of every root; the subquery reads its own
+                expr = QueryCompiler.correlatedSort(dialect, sort.childTable(), sort.column(), sort.fkColumn(),
+                        typeModel.tableName(), typeModel.idColumn(), sort.ascending()).render(dialect);
+            }
             String alias = dialect.quoteIdentifier("agg_" + aggIndex);
-            selectColumns.add(expr + " AS " + alias);
+            aggregates.add(expr + " AS " + alias);
             orderByTerms.add(alias);
             seekTerms.add(expr);
             aggIndex++;
@@ -222,8 +248,9 @@ public final class SqlBuilder {
         JoinEdge edge = new JoinEdge.ToMany(
                 new ColumnRef.Simple(typeModel.idColumn(), typeModel.tableName()),
                 new ColumnRef.ForeignKey(fkColumn, childTable));
-        shell.projection(String.join(", ", selectColumns)).join(edge, joinAlias);
-        return new CursorProjection(shell.build().render(dialect), orderByTerms, seekTerms);
+        SqlFragment.Query shell = QueryCompiler.groupedShell(read, typeModel, dialect, edge, joinAlias,
+                String.join(", ", aggregates));
+        return new CursorProjection(shell, orderByTerms, seekTerms);
     }
 
     public String correlatedSort(String childTable, String leafColumn, String fkColumn,

@@ -789,17 +789,129 @@ class ValidationDiagnosticsTest {
         TaskResult result = runTask(sourceDir, classesDir, generatedDir, "Note.java", "Notes.java");
 
         assertFalse(result.success(), "First combined with a Limit or PageRequest parameter must be rejected");
-        assertFirstWithPagingRejected(result, notesSource, "findFirst3ByTitle", "Limit");
-        assertFirstWithPagingRejected(result, notesSource, "findFirstByText", "PageRequest");
+        assertRejectedOnDeclaration(result, notesSource, "findFirst3ByTitle",
+                "combines the First keyword with a Limit parameter");
+        assertRejectedOnDeclaration(result, notesSource, "findFirstByText",
+                "combines the First keyword with a PageRequest parameter");
         assertTrue(result.diagnostics().stream().noneMatch(d -> d.getKind() == Diagnostic.Kind.ERROR
                         && d.getMessage(Locale.ROOT).contains("findByTitleOrderByAgeAsc")),
                 "a Limit parameter without First must not be reported:"
                         + System.lineSeparator() + result.diagnostics());
     }
 
-    /** Exactly one error names {@code method} in Notes.java, on the line that declares it, and says why. */
-    private static void assertFirstWithPagingRejected(TaskResult result, String notesSource, String method,
-                                                      String parameterType) {
+    @Test
+    void rejectsMoreThanOneRowWindowParameter() throws Exception {
+        // Jakarta Data allows one row window per method, so two Limit parameters, two PageRequest parameters,
+        // or a Limit with a PageRequest must be rejected. All three compiled, the first parameter silently
+        // winning. Each error sits on its own method, and a sibling with one Limit is still generated.
+        Path sourceDir = Files.createDirectories(workspace.resolve("src/window-params"));
+        Path classesDir = Files.createDirectories(workspace.resolve("classes-window-params"));
+        Path generatedDir = Files.createDirectories(workspace.resolve("generated-window-params"));
+        String notesSource = """
+                package windowparams;
+                import jakarta.data.Limit;
+                import jakarta.data.page.Page;
+                import jakarta.data.page.PageRequest;
+                import jakarta.data.repository.CrudRepository;
+                import jakarta.data.repository.Repository;
+                import java.util.List;
+                @Repository
+                public interface Notes extends CrudRepository<Note, Long> {
+                    List<Note> findByTitle(String title, Limit first, Limit second);
+                    Page<Note> findByText(String text, PageRequest first, PageRequest second);
+                    Page<Note> findByAge(int age, PageRequest pageRequest, Limit limit);
+                    List<Note> findByTitleOrderByAgeAsc(String title, Limit limit);
+                }
+                """;
+        writeNoteFixture(sourceDir, "windowparams", notesSource);
+
+        TaskResult result = runTask(sourceDir, classesDir, generatedDir, "Note.java", "Notes.java");
+
+        assertFalse(result.success(), "a method with more than one row window parameter must be rejected");
+        assertRejectedOnDeclaration(result, notesSource, "findByTitle", "declares 2 Limit parameters");
+        assertRejectedOnDeclaration(result, notesSource, "findByText", "declares 2 PageRequest parameters");
+        assertRejectedOnDeclaration(result, notesSource, "findByAge",
+                "combines a Limit parameter with a PageRequest parameter");
+        String impl = sqlFlat(generatedDir.resolve("windowparams/Notes_.java"));
+        assertTrue(bodyOf(impl, "public List<Note> findByTitleOrderByAgeAsc(String title, Limit limit)")
+                        .contains(".param(\"limit\", limit.maxResults())"),
+                "the valid sibling must still be generated with its Limit bound:" + System.lineSeparator() + impl);
+    }
+
+    @Test
+    void rejectsLimitAndPageRequestOnCountExistsDeleteAndNativeQuery() throws Exception {
+        // A Limit or PageRequest parameter pages a result; COUNT, EXISTS, DELETE and a native @Query
+        // return none, so the parameter used to compile and then be silently dropped: never bound, never
+        // rendered. Each error sits on its own method, and a sibling find with one Limit is still
+        // generated.
+        Path sourceDir = Files.createDirectories(workspace.resolve("src/nonfind-window"));
+        Path classesDir = Files.createDirectories(workspace.resolve("classes-nonfind-window"));
+        Path generatedDir = Files.createDirectories(workspace.resolve("generated-nonfind-window"));
+        String notesSource = """
+                package nonfindwindow;
+                import jakarta.data.Limit;
+                import jakarta.data.page.PageRequest;
+                import jakarta.data.repository.CrudRepository;
+                import jakarta.data.repository.Query;
+                import jakarta.data.repository.Repository;
+                import java.util.List;
+                @Repository
+                public interface Notes extends CrudRepository<Note, Long> {
+                    long countByTitle(String title, Limit limit);
+                    long countByText(String text, PageRequest pageRequest);
+                    boolean existsByTitle(String title, Limit limit);
+                    boolean existsByText(String text, PageRequest pageRequest);
+                    void deleteByTitle(String title, Limit limit);
+                    void deleteByText(String text, PageRequest pageRequest);
+                    @Query("SELECT id FROM notes WHERE title = :title")
+                    List<Note> nativeByLimit(String title, Limit limit);
+                    @Query("SELECT id FROM notes WHERE title = :title")
+                    List<Note> nativeByPageRequest(String title, PageRequest pageRequest);
+                    List<Note> findByTitleOrderByAgeAsc(String title, Limit limit);
+                }
+                """;
+        writeNoteFixture(sourceDir, "nonfindwindow", notesSource);
+
+        TaskResult result = runTask(sourceDir, classesDir, generatedDir, "Note.java", "Notes.java");
+
+        assertFalse(result.success(),
+                "a Limit or PageRequest parameter on COUNT, EXISTS, DELETE or a native @Query must be rejected");
+        assertRejectedOnDeclaration(result, notesSource, "countByTitle",
+                "declares a Limit parameter, which is only meaningful for a method that returns a result to page"
+                        + " (find); COUNT does not page results. Remove the Limit parameter.");
+        assertRejectedOnDeclaration(result, notesSource, "countByText",
+                "declares a PageRequest parameter, which is only meaningful for a method that returns a result to page"
+                        + " (find); COUNT does not page results. Remove the PageRequest parameter.");
+        assertRejectedOnDeclaration(result, notesSource, "existsByTitle",
+                "declares a Limit parameter, which is only meaningful for a method that returns a result to page"
+                        + " (find); EXISTS does not page results. Remove the Limit parameter.");
+        assertRejectedOnDeclaration(result, notesSource, "existsByText",
+                "declares a PageRequest parameter, which is only meaningful for a method that returns a result to page"
+                        + " (find); EXISTS does not page results. Remove the PageRequest parameter.");
+        assertRejectedOnDeclaration(result, notesSource, "deleteByTitle",
+                "declares a Limit parameter, which is only meaningful for a method that returns a result to page"
+                        + " (find); DELETE does not page results. Remove the Limit parameter.");
+        assertRejectedOnDeclaration(result, notesSource, "deleteByText",
+                "declares a PageRequest parameter, which is only meaningful for a method that returns a result to page"
+                        + " (find); DELETE does not page results. Remove the PageRequest parameter.");
+        assertRejectedOnDeclaration(result, notesSource, "nativeByLimit",
+                "declares a Limit parameter, which is only meaningful for a method that returns a result to page"
+                        + " (find); a native @Query does not page results. Remove the Limit parameter.");
+        assertRejectedOnDeclaration(result, notesSource, "nativeByPageRequest",
+                "declares a PageRequest parameter, which is only meaningful for a method that returns a result to page"
+                        + " (find); a native @Query does not page results. Remove the PageRequest parameter.");
+        String impl = sqlFlat(generatedDir.resolve("nonfindwindow/Notes_.java"));
+        assertTrue(bodyOf(impl, "public List<Note> findByTitleOrderByAgeAsc(String title, Limit limit)")
+                        .contains(".param(\"limit\", limit.maxResults())"),
+                "the valid sibling must still be generated with its Limit bound:" + System.lineSeparator() + impl);
+    }
+
+    /**
+     * Exactly one error sits on the line of Notes.java that declares {@code method}, and it names the method
+     * followed by {@code reason}.
+     */
+    private static void assertRejectedOnDeclaration(TaskResult result, String notesSource, String method,
+                                                    String reason) {
         List<String> lines = notesSource.lines().toList();
         int declarationLine = 0;
         for (int i = 0; i < lines.size() && declarationLine == 0; i++) {
@@ -807,17 +919,16 @@ class ValidationDiagnosticsTest {
                 declarationLine = i + 1;
             }
         }
+        int line = declarationLine;
         List<Diagnostic<? extends JavaFileObject>> errors = result.diagnostics().stream()
                 .filter(d -> d.getKind() == Diagnostic.Kind.ERROR
                         && d.getSource() != null && d.getSource().getName().endsWith("Notes.java")
-                        && d.getMessage(Locale.ROOT).contains(method))
+                        && d.getLineNumber() == line)
                 .toList();
         assertTrue(errors.size() == 1
-                        && errors.getFirst().getLineNumber() == declarationLine
-                        && errors.getFirst().getMessage(Locale.ROOT).contains("First keyword with a "
-                                + parameterType + " parameter"),
-                "expected one First/" + parameterType + " error on " + method + " at Notes.java:"
-                        + declarationLine + ":" + System.lineSeparator() + result.diagnostics());
+                        && errors.getFirst().getMessage(Locale.ROOT).contains("Method " + method + " " + reason),
+                "expected one error \"Method " + method + " " + reason + "\" at Notes.java:" + line + ":"
+                        + System.lineSeparator() + result.diagnostics());
     }
 
     /** Note (@Entity: id, title, text, age) + the given Notes repository source. */
@@ -962,6 +1073,117 @@ class ValidationDiagnosticsTest {
     }
 
     @Test
+    void rejectsACursorSortTheCollectionCannotKey() throws Exception {
+        // A to-many cursor key is resolved through the mapping, so a property the collection's element does not
+        // have, or a path that crosses another relation behind the collection, is reported on the method that
+        // declares the sort, and only that method is skipped. The key used to be the path text after the
+        // collection: lines.nope only failed in javac, on the generated getter call, and lines.product.name
+        // compiled into SQL comparing a lines column "product_name" that does not exist.
+        Path sourceDir = Files.createDirectories(workspace.resolve("src/bad-cursor-sort"));
+        Path classesDir = Files.createDirectories(workspace.resolve("classes-bad-cursor-sort"));
+        Path generatedDir = Files.createDirectories(workspace.resolve("generated-bad-cursor-sort"));
+        Files.writeString(sourceDir.resolve("Product.java"), """
+                package badcursor;
+                import io.github.fludakit.data.annotation.AggregateRoot;
+                import io.github.fludakit.data.annotation.Identity;
+                @AggregateRoot
+                public class Product {
+                    @Identity Long id;
+                    String name;
+                    public Long getId() { return id; }
+                    public void setId(Long id) { this.id = id; }
+                    public String getName() { return name; }
+                    public void setName(String name) { this.name = name; }
+                }
+                """);
+        Files.writeString(sourceDir.resolve("Line.java"), """
+                package badcursor;
+                import io.github.fludakit.data.annotation.Association;
+                import io.github.fludakit.data.annotation.Entity;
+                import io.github.fludakit.data.annotation.Identity;
+                @Entity
+                public class Line {
+                    @Identity Long id;
+                    @Association Product product;
+                    Order order;
+                    public Long getId() { return id; }
+                    public void setId(Long id) { this.id = id; }
+                    public Product getProduct() { return product; }
+                    public void setProduct(Product product) { this.product = product; }
+                    public Order getOrder() { return order; }
+                    public void setOrder(Order order) { this.order = order; }
+                }
+                """);
+        Files.writeString(sourceDir.resolve("LineRepository.java"), """
+                package badcursor;
+                import jakarta.data.repository.CrudRepository;
+                import jakarta.data.repository.Repository;
+                @Repository
+                public interface LineRepository extends CrudRepository<Line, Long> { }
+                """);
+        Files.writeString(sourceDir.resolve("Order.java"), """
+                package badcursor;
+                import io.github.fludakit.data.annotation.AggregateRoot;
+                import io.github.fludakit.data.annotation.Identity;
+                import java.util.ArrayList;
+                import java.util.List;
+                @AggregateRoot
+                public class Order {
+                    @Identity Long id;
+                    String status;
+                    List<Line> lines = new ArrayList<>();
+                    public Long getId() { return id; }
+                    public void setId(Long id) { this.id = id; }
+                    public String getStatus() { return status; }
+                    public void setStatus(String status) { this.status = status; }
+                    public List<Line> getLines() { return lines; }
+                    public void setLines(List<Line> lines) { this.lines = lines; }
+                }
+                """);
+        String ordersSource = """
+                package badcursor;
+                import jakarta.data.page.CursoredPage;
+                import jakarta.data.page.PageRequest;
+                import jakarta.data.repository.CrudRepository;
+                import jakarta.data.repository.Find;
+                import jakarta.data.repository.OrderBy;
+                import jakarta.data.repository.Repository;
+                @Repository
+                public interface Orders extends CrudRepository<Order, Long> {
+                    @Find
+                    @OrderBy("lines.nope")
+                    CursoredPage<Order> byNope(PageRequest pageRequest);
+                    @Find
+                    @OrderBy("lines.product.name")
+                    CursoredPage<Order> byProductName(PageRequest pageRequest);
+                }
+                """;
+        Files.writeString(sourceDir.resolve("Orders.java"), ordersSource);
+
+        TaskResult result = runTask(sourceDir, classesDir, generatedDir,
+                "Product.java", "Line.java", "LineRepository.java", "Order.java", "Orders.java");
+
+        assertFalse(result.success(), "a cursor sort the collection cannot key must be rejected");
+        List<String> lines = ordersSource.lines().toList();
+        for (String[] rejection : new String[][] {
+                {"byNope", "Unknown sort property 'lines.nope' on badcursor.Order"},
+                {"byProductName", "Cannot sort a cursor-paged read by 'lines.product.name': it crosses another"
+                        + " relation behind the collection"}}) {
+            int line = lines.indexOf("    CursoredPage<Order> " + rejection[0] + "(PageRequest pageRequest);") + 1;
+            String expected = "could not generate method '" + rejection[0] + "': " + rejection[1];
+            List<String> errors = result.diagnostics().stream()
+                    .filter(d -> d.getKind() == Diagnostic.Kind.ERROR
+                            && d.getSource() != null && d.getSource().getName().endsWith("Orders.java")
+                            && d.getLineNumber() == line)
+                    .map(d -> d.getMessage(Locale.ROOT))
+                    .toList();
+            assertTrue(errors.size() == 1 && errors.getFirst().contains(expected),
+                    "expected one error \"" + expected + "\" at Orders.java:" + line + ":"
+                            + System.lineSeparator() + result.diagnostics());
+        }
+    }
+
+    @Test
     void rejectsASliceReturnBecauseThereIsNoGeneratedShapeForIt() throws Exception {
         // A Slice return used to fall through to the single-result path and produce a query whose
         // terminal did not match the declaration: it compiled, and handed back one row where the
@@ -1022,5 +1244,92 @@ class ValidationDiagnosticsTest {
                         && d.getMessage(Locale.ROOT).contains("incompatible types")),
                 "the rejection must report a type error:"
                         + System.lineSeparator() + result.diagnostics());
+    }
+
+    @Test
+    void rejectsACursorSortOnAToOneAssociationPath() throws Exception {
+        // A to-one cursor sort would need that association's own join, and the cursor emitter only tracks a
+        // join already crossed by a criterion, never one added purely for a sort. Extending it to splice an
+        // extra join for a sort-only path, and to keep that correct together with a simultaneous to-many
+        // aggregation shell (whose GROUP BY functional dependency is not guaranteed across dialects), is
+        // deferred, so the path is rejected on the method that declares it; the method's valid sibling is
+        // still generated. The path used to flatten to a column no table has, "owner_label".
+        Path sourceDir = Files.createDirectories(workspace.resolve("src/bad-toone-sort"));
+        Path classesDir = Files.createDirectories(workspace.resolve("classes-bad-toone-sort"));
+        Path generatedDir = Files.createDirectories(workspace.resolve("generated-bad-toone-sort"));
+        Files.writeString(sourceDir.resolve("Owner.java"), """
+                package badtoone;
+                import io.github.fludakit.data.annotation.Entity;
+                import io.github.fludakit.data.annotation.Identity;
+                @Entity
+                public class Owner {
+                    @Identity Long id;
+                    String label;
+                    public Long getId() { return id; }
+                    public void setId(Long id) { this.id = id; }
+                    public String getLabel() { return label; }
+                    public void setLabel(String label) { this.label = label; }
+                }
+                """);
+        Files.writeString(sourceDir.resolve("Widget.java"), """
+                package badtoone;
+                import io.github.fludakit.data.annotation.AggregateRoot;
+                import io.github.fludakit.data.annotation.Association;
+                import io.github.fludakit.data.annotation.Identity;
+                @AggregateRoot
+                public class Widget {
+                    @Identity Long id;
+                    String fullName;
+                    @Association Owner owner;
+                    public Long getId() { return id; }
+                    public void setId(Long id) { this.id = id; }
+                    public String getFullName() { return fullName; }
+                    public void setFullName(String fullName) { this.fullName = fullName; }
+                    public Owner getOwner() { return owner; }
+                    public void setOwner(Owner owner) { this.owner = owner; }
+                }
+                """);
+        String widgetsSource = """
+                package badtoone;
+                import jakarta.data.page.CursoredPage;
+                import jakarta.data.page.PageRequest;
+                import jakarta.data.repository.CrudRepository;
+                import jakarta.data.repository.Find;
+                import jakarta.data.repository.OrderBy;
+                import jakarta.data.repository.Repository;
+                @Repository
+                public interface Widgets extends CrudRepository<Widget, Long> {
+                    @Find
+                    @OrderBy("owner.label")
+                    CursoredPage<Widget> byOwnerLabel(PageRequest pageRequest);
+                    @Find
+                    @OrderBy("fullName")
+                    CursoredPage<Widget> byFullName(PageRequest pageRequest);
+                }
+                """;
+        Files.writeString(sourceDir.resolve("Widgets.java"), widgetsSource);
+
+        TaskResult result = runTask(sourceDir, classesDir, generatedDir, "Owner.java", "Widget.java", "Widgets.java");
+
+        assertFalse(result.success(), "a cursor sort on a to-one association path must be rejected");
+        List<String> lines = widgetsSource.lines().toList();
+        int line = lines.indexOf("    CursoredPage<Widget> byOwnerLabel(PageRequest pageRequest);") + 1;
+        String expected = "could not generate method 'byOwnerLabel': Cannot sort a cursor-paged read by"
+                + " 'owner.label': it crosses a to-one association that this cursor sort does not join";
+        List<String> errors = result.diagnostics().stream()
+                .filter(d -> d.getKind() == Diagnostic.Kind.ERROR
+                        && d.getSource() != null && d.getSource().getName().endsWith("Widgets.java")
+                        && d.getLineNumber() == line)
+                .map(d -> d.getMessage(Locale.ROOT))
+                .toList();
+        assertTrue(errors.size() == 1 && errors.getFirst().contains(expected),
+                "expected one error \"" + expected + "\" at Widgets.java:" + line + ":"
+                        + System.lineSeparator() + result.diagnostics());
+
+        String impl = sqlFlat(generatedDir.resolve("badtoone/Widgets_.java"));
+        assertTrue(impl.contains("CURSOR_BY_FULL_NAME_SQL = \"SELECT \"id\", \"full_name\", \"owner_id\""
+                        + " FROM \"widgets\" WHERE (:cursor0 IS NULL OR ((\"full_name\" > :cursor0)))"
+                        + " ORDER BY \"full_name\" ASC\""),
+                "the valid sibling sort must still be generated:" + System.lineSeparator() + impl);
     }
 }

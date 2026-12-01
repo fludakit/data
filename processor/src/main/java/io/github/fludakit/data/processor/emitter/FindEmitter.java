@@ -7,6 +7,7 @@ import io.github.fludakit.data.metadata.ColumnPlacement;
 import io.github.fludakit.data.metadata.ColumnRef;
 import io.github.fludakit.data.metadata.JoinEdge;
 import io.github.fludakit.data.metadata.TypeDefinition;
+import io.github.fludakit.data.metadata.UnknownAttributePathException;
 import io.github.fludakit.data.processor.context.MethodContext;
 import io.github.fludakit.data.processor.context.MethodContext.Operation;
 import io.github.fludakit.data.processor.context.RepositoryContext;
@@ -20,6 +21,7 @@ import io.github.fludakit.data.query.SortSpec;
 import io.github.fludakit.data.query.Window;
 import io.github.fludakit.data.sql.SqlBuilder;
 import io.github.fludakit.data.sql.SqlDialect;
+import io.github.fludakit.data.sql.SqlFragment;
 
 import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.VariableElement;
@@ -93,15 +95,18 @@ final class FindEmitter {
      * @return the method spec, or {@code null} if the method is not handled by this emitter
      */
     MethodSpec emit(RepositoryContext ctx, MethodContext method) {
+        LocalNames locals = LocalNames.of(method);
         return switch (method.query()) {
-            case QueryDefinition.Native ignored -> emitCustomQuery(ctx, method);
-            case QueryDefinition.Count ignored -> emitCount(ctx, method);
-            case QueryDefinition.Exists ignored -> emitExists(ctx, method);
+            case QueryDefinition.Native ignored -> emitCustomQuery(ctx, method, locals);
+            case QueryDefinition.Count ignored -> emitCount(ctx, method, locals);
+            case QueryDefinition.Exists ignored -> emitExists(ctx, method, locals);
             case QueryDefinition.Read read -> switch (read.window()) {
-                case Window.Offset ignored -> offsetPages.emitOffsetPagedFinder(overrideFor(ctx, method), ctx, method);
-                case Window.Cursor ignored -> cursorPages.emitCursorPagedFinder(overrideFor(ctx, method), ctx, method);
-                case Window.None ignored -> emitPlainFinder(ctx, method);
-                case Window.Limit ignored -> emitPlainFinder(ctx, method);
+                case Window.Offset ignored ->
+                        offsetPages.emitOffsetPagedFinder(overrideFor(ctx, method), ctx, method, locals);
+                case Window.Cursor ignored ->
+                        cursorPages.emitCursorPagedFinder(overrideFor(ctx, method), ctx, method, locals);
+                case Window.None ignored -> emitPlainFinder(ctx, method, locals);
+                case Window.Limit ignored -> emitPlainFinder(ctx, method, locals);
             };
             default -> null;
         };
@@ -109,8 +114,9 @@ final class FindEmitter {
 
     /**
      * Select shell from the method's {@link QueryDefinition.Read}. A static {@code First<n>} cap
-     * ({@link Window.None}) stays on the shell, so the compiler renders it after the {@code ORDER BY}; a
-     * parameter window is not part of the shell (paged limit/seek are applied later).
+     * ({@link Window.None}) and a {@link Window.Limit} parameter stay on the shell, so the compiler renders
+     * them after the {@code ORDER BY}; a {@code PageRequest} window is not part of the shell (paged
+     * limit/seek are applied later).
      */
     private static QueryDefinition.Read selectShell(MethodContext method) {
         QueryDefinition.Read read = requireRead(method);
@@ -118,7 +124,9 @@ final class FindEmitter {
             case COUNT, EXISTS -> ResultKind.LIST;
             default -> read.resultKind();
         };
-        Window window = read.window() instanceof Window.None ? read.window() : Window.None.unpaged();
+        Window window = read.window() instanceof Window.None || read.window() instanceof Window.Limit
+                ? read.window()
+                : Window.None.unpaged();
         return new QueryDefinition.Read(
                 rk, read.predicates(), read.paramBindings(), read.distinct(),
                 read.order(), window);
@@ -159,21 +167,22 @@ final class FindEmitter {
 
     // ── Plain finder ─────────────────────────────────────────────────────
 
-    private MethodSpec emitPlainFinder(RepositoryContext ctx, MethodContext method) {
+    private MethodSpec emitPlainFinder(RepositoryContext ctx, MethodContext method, LocalNames locals) {
         MethodSpec.Builder builder = overrideFor(ctx, method);
 
         String sql = selectSql.buildSelectSql(ctx, method);
         String constBase = method.sqlConstantBase();
         String constName = ctx.registerConstant(constBase, sql);
 
-        addPlainFinderBody(builder, ctx, method, constName);
+        addPlainFinderBody(builder, ctx, method, constName, locals);
         return builder.build();
     }
 
     private void addPlainFinderBody(MethodSpec.Builder builder, RepositoryContext ctx,
-                                     MethodContext method, String sqlConstantName) {
+                                     MethodContext method, String sqlConstantName, LocalNames locals) {
         ClassName rowMapperType = ctx.rowMapperType();
         boolean needsHydration = hasToManyCollections(ctx.entity());
+        String result = locals.name("result");
 
         CodeBlock.Builder body = CodeBlock.builder();
 
@@ -181,37 +190,53 @@ final class FindEmitter {
             // For aggregate roots, capture result in a variable and hydrate before returning
             if (method.resultKind() == ResultKind.STREAM) {
                 // Stream: get list first, hydrate, then convert to stream
-                body.add("var $L = jdbcClient\n", "result");
+                body.add("var $L = $L\n", result, locals.jdbcClient());
                 body.add("    .sql($L)\n", sqlConstantName);
+                appendLimitBindings(body, method);
                 ParamBindingCode.append(body, method);
                 body.add("    .query(new $T())\n", rowMapperType);
                 body.add("    .list();\n");
-                emitHydrationCall(dialect, body, ResultKind.LIST, ctx);
-                body.add("return $L.stream();", "result");
+                emitHydrationCall(dialect, body, ResultKind.LIST, ctx, result);
+                body.add("return $L.stream();", result);
             } else {
-                body.add("var $L = jdbcClient\n", "result");
+                body.add("var $L = $L\n", result, locals.jdbcClient());
                 body.add("    .sql($L)\n", sqlConstantName);
+                appendLimitBindings(body, method);
                 ParamBindingCode.append(body, method);
                 body.add("    .query(new $T())\n", rowMapperType);
                 emitTerminal(body, method.resultKind(), ctx);
                 body.add(";\n");
-                emitHydrationCall(dialect, body, method.resultKind(), ctx);
-                body.add("return $L;", "result");
+                emitHydrationCall(dialect, body, method.resultKind(), ctx, result);
+                body.add("return $L;", result);
             }
         } else {
-            body.add("return $L\n", "jdbcClient");
+            body.add("return $L\n", locals.jdbcClient());
             body.add("    .sql($L)\n", sqlConstantName);
+            appendLimitBindings(body, method);
             ParamBindingCode.append(body, method);
             body.add("    .query(new $T())\n", rowMapperType);
             emitTerminal(body, method.resultKind(), ctx);
             body.add(";");
         }
-        builder.addCode(ExceptionTranslation.wrap(body.build()));
+        builder.addCode(ExceptionTranslation.wrap(body.build(), locals.name("e")));
+    }
+
+    /**
+     * The {@code .param(...)} lines of a {@link Window.Limit}: its row cap, and the rows skipped before the
+     * cap ({@code startAt()} is 1-based). Nothing for any other window.
+     */
+    private static void appendLimitBindings(CodeBlock.Builder body, MethodContext method) {
+        if (requireRead(method).window() instanceof Window.Limit window) {
+            Window.ParameterNames names = Window.ParameterNames.of(method.paramBindings());
+            String limit = method.parameters().get(window.parameterIndex()).getSimpleName().toString();
+            body.add("    .param($S, $L.maxResults())\n", names.limit(), limit);
+            body.add("    .param($S, $L.startAt() - 1)\n", names.offset(), limit);
+        }
     }
 
     // ── Count ────────────────────────────────────────────────────────────
 
-    private MethodSpec emitCount(RepositoryContext ctx, MethodContext method) {
+    private MethodSpec emitCount(RepositoryContext ctx, MethodContext method, LocalNames locals) {
         MethodSpec.Builder builder = overrideFor(ctx, method);
 
         String sql = selectSql.buildCountSql(ctx, method);
@@ -219,18 +244,18 @@ final class FindEmitter {
         String constName = ctx.registerConstant(constBase, sql);
 
         CodeBlock.Builder body = CodeBlock.builder();
-        body.add("return jdbcClient\n");
+        body.add("return $L\n", locals.jdbcClient());
         body.add("    .sql($L)\n", constName);
         ParamBindingCode.append(body, method);
         body.add("    .query($T.class).single();", Long.class);
-        builder.addCode(ExceptionTranslation.wrap(body.build()));
+        builder.addCode(ExceptionTranslation.wrap(body.build(), locals.name("e")));
 
         return builder.build();
     }
 
     // ── Exists ───────────────────────────────────────────────────────────
 
-    private MethodSpec emitExists(RepositoryContext ctx, MethodContext method) {
+    private MethodSpec emitExists(RepositoryContext ctx, MethodContext method, LocalNames locals) {
         MethodSpec.Builder builder = overrideFor(ctx, method);
 
         String sql = selectSql.buildExistsSql(ctx, method);
@@ -238,11 +263,11 @@ final class FindEmitter {
         String constName = ctx.registerConstant(constBase, sql);
 
         CodeBlock.Builder body = CodeBlock.builder();
-        body.add("return jdbcClient\n");
+        body.add("return $L\n", locals.jdbcClient());
         body.add("    .sql($L)\n", constName);
         ParamBindingCode.append(body, method);
         body.add("    .query($T.class).single();", Boolean.class);
-        builder.addCode(ExceptionTranslation.wrap(body.build()));
+        builder.addCode(ExceptionTranslation.wrap(body.build(), locals.name("e")));
 
         return builder.build();
     }
@@ -254,7 +279,7 @@ final class FindEmitter {
      * Uses the raw SQL from the annotation, binds parameters by name,
      * and handles the return type (SINGLE, LIST, OPTIONAL, etc.).
      */
-    private MethodSpec emitCustomQuery(RepositoryContext ctx, MethodContext method) {
+    private MethodSpec emitCustomQuery(RepositoryContext ctx, MethodContext method, LocalNames locals) {
         MethodSpec.Builder builder = overrideFor(ctx, method);
 
         String sql = method.customSql();
@@ -270,13 +295,13 @@ final class FindEmitter {
             // DELETE query: jdbcClient.sql(SQL).param(...).update()
             boolean isVoid = method.resultKind() == ResultKind.VOID;
             if (!isVoid) body.add("return ");
-            body.add("jdbcClient\n");
+            body.add("$L\n", locals.jdbcClient());
             body.add("    .sql($L)\n", constName);
             ParamBindingCode.append(body, method);
             body.add("    .update();");
         } else {
             // SELECT query: jdbcClient.sql(SQL).param(...).query(new RowMapper()).terminal()
-            body.add("return jdbcClient\n");
+            body.add("return $L\n", locals.jdbcClient());
             body.add("    .sql($L)\n", constName);
             ParamBindingCode.append(body, method);
             body.add("    .query(new $T())\n", rowMapperType);
@@ -284,7 +309,7 @@ final class FindEmitter {
             body.add(";");
         }
 
-        builder.addCode(ExceptionTranslation.wrap(body.build()));
+        builder.addCode(ExceptionTranslation.wrap(body.build(), locals.name("e")));
         return builder.build();
     }
 
@@ -336,18 +361,20 @@ final class FindEmitter {
     }
 
     /**
-     * Emits the hydration call appropriate for the result kind, but only if the entity has collections to hydrate.
+     * Emits the hydration call on the local {@code result} appropriate for the result kind, but only if the entity
+     * has collections to hydrate.
      */
-    private static void emitHydrationCall(SqlDialect dialect, CodeBlock.Builder body, ResultKind resultKind, RepositoryContext ctx) {
+    private static void emitHydrationCall(SqlDialect dialect, CodeBlock.Builder body, ResultKind resultKind,
+                                          RepositoryContext ctx, String result) {
         HydrationEmitter hydrationEmitter = new HydrationEmitter(dialect);
         if (!hydrationEmitter.hasCollectionsToHydrate(ctx.entity())) {
             return; // No hydration needed
         }
         
         switch (resultKind) {
-            case SINGLE -> body.add("hydrate(result);\n");
-            case OPTIONAL -> body.add("result.ifPresent(this::hydrate);\n");
-            case LIST, SET, ARRAY, STREAM -> body.add("hydrateList(result);\n");
+            case SINGLE -> body.add("hydrate($L);\n", result);
+            case OPTIONAL -> body.add("$L.ifPresent(this::hydrate);\n", result);
+            case LIST, SET, ARRAY, STREAM -> body.add("hydrateList($L);\n", result);
             default -> { }
         }
     }
@@ -544,9 +571,9 @@ final class FindEmitter {
             this.select = select;
         }
 
-        MethodSpec emitOffsetPagedFinder(MethodSpec.Builder builder, RepositoryContext ctx, MethodContext method) {
-            String entityFqn = ctx.entity().typeName();
-            ClassName entityType = ClassName.bestGuess(entityFqn);
+        MethodSpec emitOffsetPagedFinder(MethodSpec.Builder builder, RepositoryContext ctx, MethodContext method,
+                                         LocalNames locals) {
+            ClassName entityType = ClassName.bestGuess(ctx.entity().typeName());
             ClassName rowMapperType = ctx.rowMapperType();
 
             // Check if method has Order<T> parameter for dynamic sorting
@@ -571,91 +598,138 @@ final class FindEmitter {
 
             // Find the PageRequest parameter name
             String pageRequestParam = findPageRequestParam(method);
+            // The row cap and the skipped rows step aside for a criterion of the same name
+            Window.ParameterNames names = Window.ParameterNames.of(method.paramBindings());
+            String limitOffset = dialect.limitOffsetClause(":" + names.limit(), ":" + names.offset());
+            // The Java locals step aside for a parameter of the same name, independently of the bind names
+            String offsetVar = locals.name("offset");
+            String contentVar = locals.name("content");
+            String totalVar = locals.name("total");
+            String hasNextVar = locals.name("hasNext");
 
             CodeBlock.Builder body = CodeBlock.builder();
 
             // long offset = (pageRequest.page() - 1) * pageRequest.size();
-            body.addStatement("long $L = ($L.page() - 1) * $L.size()", "offset", pageRequestParam, pageRequestParam);
+            body.addStatement("long $L = ($L.page() - 1) * $L.size()", offsetVar, pageRequestParam, pageRequestParam);
 
-            // If we have dynamic Order parameter, build SQL with ORDER BY at runtime
-            if (hasOrderParam) {
-                // String sql = SELECT_SQL;
-                body.addStatement("$T $L = $L", String.class, "sql", selectConstName);
-            
-                // if (orderParam != null && !orderParam.isEmpty()) { ... }
-                body.add("if ($L != null) {\n", orderParamName);
-                body.addStatement("    java.util.List<String> $L = new java.util.ArrayList<>()", "orderClauses");
-            
-                // for (jakarta.data.Sort<?> sort : orderParam.sorts()) { ... }
-                body.add("    for (jakarta.data.Sort<?> $L : $L.sorts()) {\n", "sort", orderParamName);
-            
-                // String prop = sort.property();
-                body.addStatement("        String $L = $L.property()", "prop", "sort");
-            
-                // Compile-time switch over every resolvable sort path: local paths render their column
-                // plus a runtime direction; relation paths render a pre-computed correlated aggregate
-                // (MIN for ASC, MAX for DESC) whose direction is already embedded.
-                Map<String, ColumnPlacement> orderPaths = collectDynamicOrderPaths(ctx.entity());
-                SqlBuilder sortSql = new SqlBuilder(ctx.entity()).dialect(dialect);
-                body.add("        String $L = switch ($L) {\n", "orderTerm", "prop");
-                for (Map.Entry<String, ColumnPlacement> entry : orderPaths.entrySet()) {
-                    String path = entry.getKey();
-                    ColumnPlacement placement = entry.getValue();
-                    if (placement.local()) {
-                        String column = placement.leaf().column();
-                        body.add("            case $S -> $S + ($L.isAscending() ? $S : $S);\n",
-                                path, column, "sort", " ASC", " DESC");
-                    } else {
-                        String asc = sortSql.aggregateSortTerm(placement, true);
-                        String desc = sortSql.aggregateSortTerm(placement, false);
-                        body.add("            case $S -> $L.isAscending() ? $S : $S;\n",
-                                path, "sort", asc, desc);
-                    }
-                }
-                body.add("            default -> null;\n");
-                body.add("        };\n");
-                body.add("        if ($L != null) {\n", "orderTerm");
-                body.addStatement("            $L.add($L)", "orderClauses", "orderTerm");
-                body.add("        }\n");
-                body.add("    }\n");
-            
-                // if (!orderClauses.isEmpty()) { sql += " ORDER BY " + String.join(", ", orderClauses); }
-                body.add("    if (!$L.isEmpty()) {\n", "orderClauses");
-                body.addStatement("        sql += $S + String.join($S, $L)", " ORDER BY ", ", ", "orderClauses");
-                body.add("    }\n");
-                body.add("}\n");
-            
-                // Now execute with the dynamically built SQL
-                body.add("$T<$T> $L = jdbcClient\n", List.class, entityType, "content");
-                body.add("    .sql($L + $S)\n", "sql", dialect.limitOffsetClause(":limit", ":offset"));
-            } else {
-                // Static SQL path (original behavior)
-                body.add("$T<$T> $L = jdbcClient\n", List.class, entityType, "content");
-                body.add("    .sql($L + $S)\n", selectConstName, dialect.limitOffsetClause(":limit", ":offset"));
-            }
-        
-            body.add("    .param($S, $L.size())\n", "limit", pageRequestParam);
-            body.add("    .param($S, $L)\n", "offset", "offset");
+            // The SQL source read by both requestTotal() branches below: the static constant, or a
+            // dynamically ORDER-BY'd local variable built once from the Order<T> parameter. Building it
+            // is unaffected by requestTotal() and must not be duplicated into both branches.
+            String sqlSource = hasOrderParam
+                    ? appendDynamicOrderBy(body, ctx, locals, orderParamName, selectConstName)
+                    : selectConstName;
+
+            // The row cap depends on requestTotal() at runtime, the same condition the total already
+            // reads below: requestTotal() == true has the real COUNT total, so LIMIT stays exactly
+            // pageRequest.size() and hasNext is derived from that total at the Page level (unchanged).
+            // requestTotal() == false has no COUNT to fall back on, so the content query overfetches one
+            // extra row (LIMIT size + 1); hasNext is then whether that extra row came back, and the extra
+            // row itself is trimmed off before hydration and before the page is built — it must never
+            // reach the returned content, a hydrated collection, or any other count.
+            body.add("$T<$T> $L;\n", List.class, entityType, contentVar);
+            body.add("boolean $L;\n", hasNextVar);
+            body.add("if ($L.requestTotal()) {\n", pageRequestParam);
+            body.add("    $L = $L\n", contentVar, locals.jdbcClient());
+            body.add("        .sql($L + $S)\n", sqlSource, limitOffset);
+            body.add("        .param($S, $L.size())\n", names.limit(), pageRequestParam);
+            body.add("        .param($S, $L)\n", names.offset(), offsetVar);
             ParamBindingCode.append(body, method);
-            body.add("    .query(new $T())\n", rowMapperType);
-            body.addStatement("    .list()");
-        
-            // Add hydration if entity has collections
+            body.add("        .query(new $T())\n", rowMapperType);
+            body.addStatement("        .list()");
+            body.addStatement("    $L = false", hasNextVar);
+            body.add("} else {\n");
+            body.add("    $L = $L\n", contentVar, locals.jdbcClient());
+            body.add("        .sql($L + $S)\n", sqlSource, limitOffset);
+            body.add("        .param($S, $L.size() + 1)\n", names.limit(), pageRequestParam);
+            body.add("        .param($S, $L)\n", names.offset(), offsetVar);
+            ParamBindingCode.append(body, method);
+            body.add("        .query(new $T())\n", rowMapperType);
+            body.addStatement("        .list()");
+            body.addStatement("    $L = $L.size() > $L.size()", hasNextVar, contentVar, pageRequestParam);
+            body.add("    if ($L) {\n", hasNextVar);
+            body.addStatement("        $L = $L.subList(0, $L.size())", contentVar, contentVar, pageRequestParam);
+            body.add("    }\n");
+            body.add("}\n");
+
+            // Add hydration if entity has collections — after the trim, so a hydrated collection never
+            // sees the overfetched row
             if (hasToManyCollections(ctx.entity())) {
-                body.addStatement("$L($L)", "hydrateList", "content");
+                body.addStatement("$L($L)", "hydrateList", contentVar);
             }
 
             // long total = pageRequest.requestTotal() ? jdbcClient.sql(COUNT_SQL)...single() : 0;
-            body.add("long $L = $L.requestTotal() ? jdbcClient\n", "total", pageRequestParam);
+            body.add("long $L = $L.requestTotal() ? $L\n", totalVar, pageRequestParam, locals.jdbcClient());
             body.add("    .sql($L)\n", countConstName);
             ParamBindingCode.append(body, method);
             body.addStatement("    .query($T.class).single() : 0", Long.class);
 
-            // return new SimplePage<>(pageRequest, content, total);
-            body.addStatement("return new $T<>($L, $L, $L)", SIMPLE_PAGE, pageRequestParam, "content", "total");
+            // return new SimplePage<>(pageRequest, content, hasNext, total);
+            body.addStatement("return new $T<>($L, $L, $L, $L)", SIMPLE_PAGE, pageRequestParam, contentVar,
+                    hasNextVar, totalVar);
 
-            builder.addCode(ExceptionTranslation.wrap(body.build()));
+            builder.addCode(ExceptionTranslation.wrap(body.build(), locals.name("e")));
             return builder.build();
+        }
+
+        /**
+         * Builds {@code String sql = SELECT_CONST; if (order != null) { ...splice ORDER BY... }} from the
+         * {@code Order<T>} parameter, unconditionally on requestTotal() (the dynamic ORDER BY has nothing to
+         * do with whether the total is counted), returning the local variable name the caller reads {@code sql}
+         * from.
+         */
+        private String appendDynamicOrderBy(CodeBlock.Builder body, RepositoryContext ctx, LocalNames locals,
+                                             String orderParamName, String selectConstName) {
+            String sqlVar = locals.name("sql");
+            String clausesVar = locals.name("orderClauses");
+            String sortVar = locals.name("sort");
+            String propVar = locals.name("prop");
+            String termVar = locals.name("orderTerm");
+            // String sql = SELECT_SQL;
+            body.addStatement("$T $L = $L", String.class, sqlVar, selectConstName);
+
+            // if (orderParam != null && !orderParam.isEmpty()) { ... }
+            body.add("if ($L != null) {\n", orderParamName);
+            body.addStatement("    java.util.List<String> $L = new java.util.ArrayList<>()", clausesVar);
+
+            // for (jakarta.data.Sort<?> sort : orderParam.sorts()) { ... }
+            body.add("    for (jakarta.data.Sort<?> $L : $L.sorts()) {\n", sortVar, orderParamName);
+
+            // String prop = sort.property();
+            body.addStatement("        String $L = $L.property()", propVar, sortVar);
+
+            // Compile-time switch over every resolvable sort path: local paths render their column
+            // plus a runtime direction; relation paths render a pre-computed correlated aggregate
+            // (MIN for ASC, MAX for DESC) whose direction is already embedded.
+            Map<String, ColumnPlacement> orderPaths = collectDynamicOrderPaths(ctx.entity());
+            SqlBuilder sortSql = new SqlBuilder(ctx.entity()).dialect(dialect);
+            body.add("        String $L = switch ($L) {\n", termVar, propVar);
+            for (Map.Entry<String, ColumnPlacement> entry : orderPaths.entrySet()) {
+                String path = entry.getKey();
+                ColumnPlacement placement = entry.getValue();
+                if (placement.local()) {
+                    String column = placement.leaf().column();
+                    body.add("            case $S -> $S + ($L.isAscending() ? $S : $S);\n",
+                            path, column, sortVar, " ASC", " DESC");
+                } else {
+                    String asc = sortSql.aggregateSortTerm(placement, true);
+                    String desc = sortSql.aggregateSortTerm(placement, false);
+                    body.add("            case $S -> $L.isAscending() ? $S : $S;\n",
+                            path, sortVar, asc, desc);
+                }
+            }
+            body.add("            default -> null;\n");
+            body.add("        };\n");
+            body.add("        if ($L != null) {\n", termVar);
+            body.addStatement("            $L.add($L)", clausesVar, termVar);
+            body.add("        }\n");
+            body.add("    }\n");
+
+            // if (!orderClauses.isEmpty()) { sql += " ORDER BY " + String.join(", ", orderClauses); }
+            body.add("    if (!$L.isEmpty()) {\n", clausesVar);
+            body.addStatement("        $L += $S + String.join($S, $L)", sqlVar, " ORDER BY ", ", ", clausesVar);
+            body.add("    }\n");
+            body.add("}\n");
+            return sqlVar;
         }
 
         /**
@@ -759,34 +833,34 @@ final class FindEmitter {
         private record SeekTerms(List<String> orderBy, List<String> seek) {
         }
 
-        /** The child table, and its foreign key to the root, that a to-many sort path reads from. */
-        private record ChildTable(String table, String fkColumn) {
-        }
-
-        MethodSpec emitCursorPagedFinder(MethodSpec.Builder builder, RepositoryContext ctx, MethodContext method) {
+        MethodSpec emitCursorPagedFinder(MethodSpec.Builder builder, RepositoryContext ctx, MethodContext method,
+                                         LocalNames locals) {
             TypeDefinition entity = ctx.entity();
             ClassName entityType = ClassName.bestGuess(entity.typeName());
             List<SortSpec> sorts = method.sorts();
 
             // A to-many sort is aggregated: through a LEFT JOIN of the first sorted entity collection (which is
-            // hydrated after the query), otherwise through a correlated subquery.
+            // hydrated after the query), otherwise through a correlated subquery, which is computed inside the
+            // grouped shell of that LEFT JOIN when there is one.
             boolean hasToManySort = sorts.stream().anyMatch(sort -> startsWithToMany(entity, sort.property()));
             TypeDefinition.Prop.EntityCollection hydration = hydrationCollection(entity, sorts);
 
             SqlBuilder sqlBuilder = new SqlBuilder(entity);
             sqlBuilder.dialect(dialect);
-            SqlBuilder.CursorProjection projection = cursorProjection(sqlBuilder, sorts, hydration);
+            QueryDefinition.Read shell = selectShellUnordered(method);
+            SqlBuilder.CursorProjection projection = cursorProjection(entity, sqlBuilder, shell, sorts, hydration);
             // No projection: unpaged, unordered shell; seek and order are spliced below
-            String baseSql = projection != null ? projection.shell() : sqlBuilder.sql(selectShellUnordered(method));
+            SqlFragment baseShell = projection != null ? projection.shell() : sqlBuilder.fragment(shell);
 
             SortKeys keys = sortKeys(entity, sorts, hasToManySort);
-            SeekTerms terms = seekTerms(entity, sorts, sqlBuilder, hydration, projection,
-                    keys.paths().size() > sorts.size());
+            SeekTerms terms = seekTerms(entity, sorts, sqlBuilder, projection, keys.paths().size() > sorts.size());
             // Shell + null-guarded keyset seek + ORDER BY, wrapped in a derived table when the seek compares
-            // aggregates; core renders (and re-aliases) the structured ORDER BY terms.
-            String seekStmt = sqlBuilder.pagedSeekStatement(baseSql, !method.predicates().isEmpty(), terms.seek(),
-                    keys.ascending(), true, terms.orderBy(), seekAggregates(terms.seek(), projection),
-                    dialect.quoteIdentifier(entity.tableName()));
+            // aggregates; core ANDs the seek onto the criteria (grouping an OR) and renders (and re-aliases) the
+            // structured ORDER BY terms. The row cap and the cursor keys step aside for a criterion of the same name.
+            Window.ParameterNames names = Window.ParameterNames.of(method.paramBindings());
+            String seekStmt = sqlBuilder.pagedSeekStatement(baseShell, terms.seek(), keys.ascending(), true,
+                    terms.orderBy(), seekAggregates(terms.seek(), projection),
+                    dialect.quoteIdentifier(entity.tableName()), names);
 
             String seekConstName = ctx.registerConstant(method.sqlConstantBase("CURSOR_"), seekStmt);
             // Count SQL for the total (used when requestTotal)
@@ -795,18 +869,21 @@ final class FindEmitter {
             String pageRequestParam = findPageRequestParam(method);
 
             CodeBlock.Builder body = CodeBlock.builder();
-            addContentQuery(body, ctx, method, seekConstName, pageRequestParam, terms.seek().size());
-            if (hydration != null) {
-                // Hydrate the to-many relation the cursor values are read from
-                body.addStatement("$L($L)", "hydrateList", "content");
+            addContentQuery(body, ctx, method, seekConstName, pageRequestParam, terms.seek().size(), names, locals);
+            if (hasToManySort) {
+                // Hydrate every to-many collection on the entity, not only the one that drives the SQL
+                // projection: a cursor key on an element-collection-only sort is read from this same
+                // collection below, and an unhydrated collection reads back empty, yielding a null key that
+                // corrupts keyset paging.
+                body.addStatement("$L($L)", "hydrateList", locals.name("content"));
             }
-            body.addStatement("$T<$T> $L = new $T<>()", List.class, CURSOR, "cursors", ArrayList.class);
+            body.addStatement("$T<$T> $L = new $T<>()", List.class, CURSOR, locals.name("cursors"), ArrayList.class);
             if (!keys.paths().isEmpty()) {
-                addCursorExtraction(body, entity, entityType, sorts, keys);
+                addCursorExtraction(body, entity, entityType, sorts, keys, locals);
             }
-            addTotalAndReturn(body, method, pageRequestParam, countConstName);
+            addTotalAndReturn(body, method, pageRequestParam, countConstName, locals);
 
-            builder.addCode(ExceptionTranslation.wrap(body.build()));
+            builder.addCode(ExceptionTranslation.wrap(body.build(), locals.name("e")));
             return builder.build();
         }
 
@@ -831,24 +908,25 @@ final class FindEmitter {
         }
 
         /**
-         * The LEFT JOIN / GROUP BY shell aggregating the sorts into the hydrated collection, or {@code null}
-         * without a hydrated collection that has a resolved definition.
+         * The LEFT JOIN / WHERE / GROUP BY shell over {@code shell}'s criteria joining the hydrated collection, with
+         * one aggregate per to-many sort in sort order (of the hydrated collection or of any other child table), or
+         * {@code null} without a hydrated collection that has a resolved definition.
          */
-        private static SqlBuilder.CursorProjection cursorProjection(SqlBuilder sqlBuilder, List<SortSpec> sorts,
+        private static SqlBuilder.CursorProjection cursorProjection(TypeDefinition entity, SqlBuilder sqlBuilder,
+                                                                    QueryDefinition.Read shell, List<SortSpec> sorts,
                                                                     TypeDefinition.Prop.EntityCollection hydration) {
             if (hydration == null || hydration.definition() == null) {
                 return null;
             }
-            // child column -> ascending, in sort order
-            Map<String, Boolean> sortColumns = new LinkedHashMap<>();
+            List<SqlBuilder.ToManySort> toManySorts = new ArrayList<>();
             for (SortSpec sort : sorts) {
-                String path = sort.property();
-                if (path.contains(".") && pathHead(path).equals(hydration.name())) {
-                    sortColumns.put(childColumn(path), sort.ascending());
+                SqlBuilder.ToManySort toManySort = toManySort(entity, sort);
+                if (toManySort != null) {
+                    toManySorts.add(toManySort);
                 }
             }
-            return sqlBuilder.cursorSortProjection(hydration.definition().tableName(), hydration.fkColumn(),
-                    hydration.name() + "_", sortColumns);
+            return sqlBuilder.cursorSortProjection(shell, hydration.definition().tableName(), hydration.fkColumn(),
+                    hydration.name() + "_", toManySorts);
         }
 
         /** The sort paths and directions, plus the id (ascending) as a unique tail behind a to-many sort. */
@@ -872,31 +950,30 @@ final class FindEmitter {
         }
 
         /**
-         * One ORDER BY term and one seek term per sort: the projection's alias and aggregate for the hydrated
-         * collection, a correlated subquery for other to-many paths, else the quoted (flattened) column. With
+         * One ORDER BY term and one seek term per sort: for a to-many path the projection's alias and aggregate when
+         * there is a projection, else a correlated subquery; for a root scalar or an embedded leaf, the quoted
+         * column the path resolves to, through the same model navigation as every other path. With
          * {@code idTieBreaker}, the root-qualified id column is appended.
          */
         private SeekTerms seekTerms(TypeDefinition entity, List<SortSpec> sorts, SqlBuilder sqlBuilder,
-                                    TypeDefinition.Prop.EntityCollection hydration,
                                     SqlBuilder.CursorProjection projection, boolean idTieBreaker) {
             List<String> orderByTerms = new ArrayList<>();
             List<String> seekTerms = new ArrayList<>();
             int aggIndex = 0;
             for (SortSpec sort : sorts) {
-                String path = sort.property();
-                ChildTable child = path.contains(".") ? childTableOf(entity, path) : null;
+                SqlBuilder.ToManySort toManySort = toManySort(entity, sort);
                 String orderByTerm;
                 String seekTerm;
-                if (child == null) {
-                    orderByTerm = dialect.quoteIdentifier(path.replace('.', '_'));
+                if (toManySort == null) {
+                    orderByTerm = dialect.quoteIdentifier(localSortColumn(entity, sort));
                     seekTerm = orderByTerm;
-                } else if (hydration != null && pathHead(path).equals(hydration.name())) {
+                } else if (projection != null) {
                     orderByTerm = projection.orderByTerms().get(aggIndex);
                     seekTerm = projection.seekTerms().get(aggIndex);
                     aggIndex++;
                 } else {
-                    orderByTerm = sqlBuilder.correlatedSort(child.table(), childColumn(path), child.fkColumn(),
-                            entity.tableName(), entity.idColumn(), sort.ascending());
+                    orderByTerm = sqlBuilder.correlatedSort(toManySort.childTable(), toManySort.column(),
+                            toManySort.fkColumn(), entity.tableName(), entity.idColumn(), toManySort.ascending());
                     seekTerm = orderByTerm;
                 }
                 orderByTerms.add(orderByTerm);
@@ -913,17 +990,61 @@ final class FindEmitter {
         }
 
         /**
-         * The child table of the dotted {@code path}'s head: a resolved entity collection or an element
-         * collection; {@code null} for any other head.
+         * The to-many key {@code sort} reads, resolved through the mapping like every other sort: the child table, its
+         * foreign key to the root and the mapped column of the leaf ({@code workHistory.yearStart} reads
+         * {@code year_start}, {@code stops.slot.startsAt} reads {@code slot_starts_at}); {@code null} unless the path
+         * starts at an entity or element collection.
+         *
+         * @throws IllegalArgumentException when the path names no property behind its collection, or crosses another
+         *                                  relation there; reported on the method, which is then skipped
          */
-        private static ChildTable childTableOf(TypeDefinition entity, String path) {
-            TypeDefinition.Prop head = entity.findProperty(pathHead(path));
-            if (head instanceof TypeDefinition.Prop.EntityCollection ec && ec.definition() != null) {
-                return new ChildTable(ec.definition().tableName(), ec.fkColumn());
-            } else if (head instanceof TypeDefinition.Prop.ElementCollection el) {
-                return new ChildTable(el.childTable(), el.fkColumn());
+        private static SqlBuilder.ToManySort toManySort(TypeDefinition entity, SortSpec sort) {
+            String path = sort.property();
+            if (!startsWithToMany(entity, path)) {
+                return null;
             }
-            return null;
+            ColumnPlacement placement;
+            try {
+                placement = entity.resolve(path);
+            } catch (UnknownAttributePathException unknown) {
+                throw new IllegalArgumentException("Unknown sort property '" + path + "' on " + entity.typeName(),
+                        unknown);
+            }
+            if (placement.edges().size() != 1) {
+                throw new IllegalArgumentException("Cannot sort a cursor-paged read by '" + path
+                        + "': it crosses another relation behind the collection");
+            }
+            JoinEdge edge = placement.edges().getFirst();
+            return new SqlBuilder.ToManySort(edge.childTable(), edge.childColumn(), placement.leaf().column(),
+                    sort.ascending());
+        }
+
+        /**
+         * The mapped column of a sort path that is not a to-many key: a root scalar or an embedded leaf, resolved
+         * through the mapping like every other sort ({@code fullName} reads {@code full_name}, {@code
+         * address.zipCode} reads {@code address_zip_code}). Both are local — {@link ColumnPlacement#edges()} is
+         * empty — because an embedded value object flattens into the owner's own table and never crosses a
+         * relation. The path used to be rendered from its own Java text (dots flattened to underscores), which is
+         * wrong the moment a segment is camelCase or the leaf lives behind an embedded prefix.
+         *
+         * @throws IllegalArgumentException when the path is unknown, or crosses a to-one association: a cursor seek
+         *                                  needs that association's own join, and this emitter only tracks a join
+         *                                  already crossed by a criterion, never one added purely for a sort
+         */
+        private static String localSortColumn(TypeDefinition entity, SortSpec sort) {
+            String path = sort.property();
+            ColumnPlacement placement;
+            try {
+                placement = entity.resolve(path);
+            } catch (UnknownAttributePathException unknown) {
+                throw new IllegalArgumentException("Unknown sort property '" + path + "' on " + entity.typeName(),
+                        unknown);
+            }
+            if (!placement.local()) {
+                throw new IllegalArgumentException("Cannot sort a cursor-paged read by '" + path
+                        + "': it crosses a to-one association that this cursor sort does not join");
+            }
+            return placement.leaf().column();
         }
 
         /** The projection's aggregate seek terms when the seek compares MIN/MAX aggregates, else {@code null}. */
@@ -937,48 +1058,68 @@ final class FindEmitter {
             return path.substring(0, path.indexOf('.'));
         }
 
-        /** The child column of a dotted path: everything after the head, with dots flattened to underscores. */
-        private static String childColumn(String path) {
-            return path.substring(path.indexOf('.') + 1).replace('.', '_');
-        }
-
         // ── Method body ──────────────────────────────────────────────────
 
-        /** {@code var content = jdbcClient.sql(seek + LIMIT)} with the limit, cursor and predicate bindings. */
+        /**
+         * {@code var content = jdbcClient.sql(seek + LIMIT)} with the limit, cursor and predicate bindings, the
+         * limit and the cursor keys bound under {@code names}.
+         */
         private void addContentQuery(CodeBlock.Builder body, RepositoryContext ctx, MethodContext method,
-                                     String seekConstName, String pageRequestParam, int cursorKeyCount) {
-            body.addStatement("$T sql = $L + $S", String.class, seekConstName, dialect.limitClause(":limit"));
-            body.add("var $L = jdbcClient\n", "content");
-            body.add("    .sql(sql)\n");
-            body.add("    .param($S, $L.size())\n", "limit", pageRequestParam);
+                                     String seekConstName, String pageRequestParam, int cursorKeyCount,
+                                     Window.ParameterNames names, LocalNames locals) {
+            String sqlVar = locals.name("sql");
+            String cursorVar = locals.name("c");
+            String contentVar = locals.name("content");
+            String hasNextVar = locals.name("hasNext");
+            body.addStatement("$T $L = $L + $S", String.class, sqlVar, seekConstName,
+                    dialect.limitClause(":" + names.limit()));
+            body.add("var $L = $L\n", contentVar, locals.jdbcClient());
+            body.add("    .sql($L)\n", sqlVar);
+            // One extra row beyond the requested size: cursor paging has no COUNT-based alternative for
+            // "is there a next page" (the count is of the WHOLE result, not of what lies beyond this page),
+            // so an overfetched row is the only signal. It is trimmed off immediately below, before
+            // hydration and before the cursor keys are read, so it never reaches the returned content, a
+            // hydrated collection, the cursor-key list, or any other count.
+            body.add("    .param($S, $L.size() + 1)\n", names.limit(), pageRequestParam);
             for (int i = 0; i < cursorKeyCount; i++) {
-                body.add("    .param($S, $L.cursor().map(c -> c.get($L)).orElse(null))\n",
-                        "cursor" + i, pageRequestParam, i);
+                body.add("    .param($S, $L.cursor().map($L -> $L.get($L)).orElse(null))\n",
+                        names.cursor(i), pageRequestParam, cursorVar, cursorVar, i);
             }
             ParamBindingCode.append(body, method);
             body.add("    .query(new $T())\n", ctx.rowMapperType());
             body.addStatement("    .list()");
+            body.addStatement("boolean $L = $L.size() > $L.size()", hasNextVar, contentVar, pageRequestParam);
+            body.add("if ($L) {\n", hasNextVar);
+            body.addStatement("    $L = $L.subList(0, $L.size())", contentVar, contentVar, pageRequestParam);
+            body.add("}\n");
         }
 
         /** {@code sortPaths}, {@code sortDirs}, a {@code ValueReader} over the key paths, and one cursor per row. */
         private static void addCursorExtraction(CodeBlock.Builder body, TypeDefinition entity, ClassName entityType,
-                                                List<SortSpec> sorts, SortKeys keys) {
-            addAsList(body, String.class, "sortPaths", "$S", keys.paths());
-            addAsList(body, Boolean.class, "sortDirs", "$L", keys.ascending());
+                                                List<SortSpec> sorts, SortKeys keys, LocalNames locals) {
+            String sortPathsVar = locals.name("sortPaths");
+            String sortDirsVar = locals.name("sortDirs");
+            String accessVar = locals.name("access");
+            String pathVar = locals.name("path");
+            String rowVar = locals.name("row");
+            addAsList(body, String.class, sortPathsVar, "$S", keys.paths());
+            addAsList(body, Boolean.class, sortDirsVar, "$L", keys.ascending());
 
-            body.add("$T<$T> $L = (path, entity) -> {\n", VALUE_ACCESS, entityType, "access");
-            body.add("    return switch (path) {\n");
+            body.add("$T<$T> $L = ($L, $L) -> {\n", VALUE_ACCESS, entityType, accessVar, pathVar,
+                    locals.name("entity"));
+            body.add("    return switch ($L) {\n", pathVar);
             for (String path : keys.paths()) {
-                addValueReaderCase(body, entity, entityType, sorts, path);
+                addValueReaderCase(body, entity, sorts, path, locals);
             }
-            body.add("        default -> throw new $T($S + path);\n",
-                    IllegalArgumentException.class, "Unknown path: ");
+            body.add("        default -> throw new $T($S + $L);\n",
+                    IllegalArgumentException.class, "Unknown path: ", pathVar);
             body.add("    };\n");
             body.addStatement("};");
 
-            body.addStatement("for ($T row : content) {\n" +
-                    "    cursors.add($T.forEntity(sortPaths, sortDirs, access, row));\n" +
-                    "}", entityType, CURSOR_KEYS);
+            body.addStatement("for ($T $L : $L) {\n" +
+                    "    $L.add($T.forEntity($L, $L, $L, $L));\n" +
+                    "}", entityType, rowVar, locals.name("content"), locals.name("cursors"), CURSOR_KEYS,
+                    sortPathsVar, sortDirsVar, accessVar, rowVar);
         }
 
         /** {@code List<type> name = Arrays.asList(...);} with each value rendered by {@code format}. */
@@ -993,39 +1134,49 @@ final class FindEmitter {
         }
 
         /** One {@code case} of the {@code ValueReader} switch: a getter, or the values along a collection path. */
-        private static void addValueReaderCase(CodeBlock.Builder body, TypeDefinition entity, ClassName entityType,
-                                               List<SortSpec> sorts, String path) {
+        private static void addValueReaderCase(CodeBlock.Builder body, TypeDefinition entity,
+                                               List<SortSpec> sorts, String path, LocalNames locals) {
+            String entityVar = locals.name("entity");
             if (!path.contains(".")) {
-                body.add("        case $S -> entity.$L();\n", path, getterName(path));
+                body.add("        case $S -> $L.$L();\n", path, entityVar, getterName(path));
                 return;
             }
             String[] parts = path.split("\\.");
+            if (!entity.isToManyPath(path)) {
+                // Not rooted at a collection (embedded value object or to-one association): a plain
+                // chained getter, same as the single-property case above.
+                StringBuilder chain = new StringBuilder(entityVar);
+                for (String part : parts) {
+                    chain.append('.').append(getterName(part)).append("()");
+                }
+                body.add("        case $S -> $L;\n", path, chain.toString());
+                return;
+            }
             String elementTypeName = resolveCollectionElementType(entity, parts[0]);
             SortSpec matchingSort = sorts.stream().filter(s -> s.property().equals(path)).findFirst().orElse(null);
-            String itemVar = parts[0] + "i";
+            String itemVar = locals.name(parts[0] + "i");
+            String headVar = locals.name("v0");
+            String valuesVar = locals.name("values");
 
             body.add("        case $S -> {\n", path);
-            body.add("            var $L = entity.$L();\n", "v0", getterName(parts[0]));
-            body.add("            if ($L instanceof $T) {\n", "v0", List.class);
-            if (entity.isToManyPath(path) && matchingSort != null) {
+            body.add("            var $L = $L.$L();\n", headVar, entityVar, getterName(parts[0]));
+            body.add("            if ($L instanceof $T) {\n", headVar, List.class);
+            if (matchingSort != null) {
                 // A to-many sort reads the MIN/MAX element value, matching the SQL aggregate
                 if (elementTypeName != null) {
                     body.add("                var $L = (($T<?>) $L).stream().map($L -> $L).toList();\n",
-                            "values", List.class, "v0", itemVar, elementChain(elementTypeName, itemVar, parts));
+                            valuesVar, List.class, headVar, itemVar, elementChain(elementTypeName, itemVar, parts));
                     String aggCall = matchingSort.ascending()
                             ? "$L.stream().min(java.util.Comparator.naturalOrder()).orElse(null)"
                             : "$L.stream().max(java.util.Comparator.naturalOrder()).orElse(null)";
-                    body.add("                yield $L.isEmpty() ? null : " + aggCall + ";\n", "values", "values");
+                    body.add("                yield $L.isEmpty() ? null : " + aggCall + ";\n", valuesVar, valuesVar);
                 } else {
                     body.add("                yield null;\n");
                 }
-            } else if (elementTypeName != null) {
-                body.add("                yield (($T<?>) $L).stream().map($L -> $L).toList();\n",
-                        List.class, "v0", itemVar, elementChain(elementTypeName, itemVar, parts));
             } else {
-                // Fallback: cast the items to the entity type
-                body.add("                yield (($T<?>) $L).stream().map($L -> (($T) $L).$L()).toList();\n",
-                        List.class, "v0", itemVar, entityType, itemVar, getterName(parts[parts.length - 1]));
+                // entity.isToManyPath(path) guarantees elementTypeName is non-null here.
+                body.add("                yield (($T<?>) $L).stream().map($L -> $L).toList();\n",
+                        List.class, headVar, itemVar, elementChain(elementTypeName, itemVar, parts));
             }
             // A non-collection intermediate value; unreachable for paths that start at a collection
             body.add("            } else {\n");
@@ -1061,13 +1212,16 @@ final class FindEmitter {
 
         /** {@code long total = ...} (counted only when requested) and the returned {@code SimpleCursoredPage}. */
         private static void addTotalAndReturn(CodeBlock.Builder body, MethodContext method, String pageRequestParam,
-                                              String countConstName) {
-            body.add("long $L = $L.requestTotal() ? jdbcClient.sql($L)", "total", pageRequestParam, countConstName);
+                                              String countConstName, LocalNames locals) {
+            String totalVar = locals.name("total");
+            String hasNextVar = locals.name("hasNext");
+            body.add("long $L = $L.requestTotal() ? $L.sql($L)", totalVar, pageRequestParam, locals.jdbcClient(),
+                    countConstName);
             ParamBindingCode.append(body, method);
             body.add(".query($T.class).single() : 0", Long.class);
             body.addStatement("");
-            body.addStatement("return new $T<>($L, $L, $L, $L)",
-                    SIMPLE_CURSORED_PAGE, pageRequestParam, "content", "cursors", "total");
-        }
-    }
+            body.addStatement("return new $T<>($L, $L, $L, $L, $L)",
+                    SIMPLE_CURSORED_PAGE, pageRequestParam, locals.name("content"), locals.name("cursors"),
+                    hasNextVar, totalVar);
+        }    }
 }

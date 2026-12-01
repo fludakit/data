@@ -14,16 +14,20 @@ public final class ExceptionTranslation {
 
     private ExceptionTranslation() {}
 
-    public static CodeBlock wrap(CodeBlock body) {
+    /**
+     * Wraps {@code body}, catching the exception as {@code exceptionVar}: a catch parameter may not redeclare a
+     * parameter of the generated method, so the caller names it clear of them.
+     */
+    public static CodeBlock wrap(CodeBlock body, String exceptionVar) {
         return CodeBlock.builder()
                 .add("try {\n")
                 .indent()
                 .add(body)
                 .add("\n")
                 .unindent()
-                .add("} catch ($T e) {\n", RuntimeException.class)
+                .add("} catch ($T $L) {\n", RuntimeException.class, exceptionVar)
                 .indent()
-                .add("throw $T.translate(e);\n", DATA_EXCEPTIONS)
+                .add("throw $T.translate($L);\n", DATA_EXCEPTIONS, exceptionVar)
                 .unindent()
                 .add("}\n")
                 .build();

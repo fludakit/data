@@ -32,4 +32,7 @@ public interface CustomerRepository extends CrudRepository<Customer, Long> {
     @Find
     @OrderBy("id")
     CursoredPage<Customer> paged(PageRequest pageRequest);
+
+    // Cursored paging over Or criteria: the keyset seek must narrow the whole Or, not only its last condition.
+    CursoredPage<Customer> findByNameOrEmailOrderByIdAsc(String name, String email, PageRequest pageRequest);
 }

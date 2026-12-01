@@ -1,5 +1,6 @@
 package io.github.fludakit.data.it.estore;
 
+import jakarta.data.Limit;
 import jakarta.data.repository.CrudRepository;
 import jakarta.data.repository.Repository;
 
@@ -27,4 +28,7 @@ public interface ProductRepository extends CrudRepository<Product, Long> {
 
     // A bare First keeps one row, so a single-entity return is well defined while several rows match.
     Product findFirstByNameContainsOrderByPriceAsc(String text);
+
+    // A Limit parameter keeps at most maxResults() rows from startAt() (1-based), after the sort.
+    List<Product> findByPriceGreaterThanOrderByPriceAsc(BigDecimal price, Limit limit);
 }

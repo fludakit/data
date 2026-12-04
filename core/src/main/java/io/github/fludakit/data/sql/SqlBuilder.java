@@ -46,11 +46,20 @@ public final class SqlBuilder {
 
     // --------------------------------------------------------------- terminal
 
+    /**
+     * Applies {@link #format} to an already-rendered statement: formats it when {@link SqlFormat#PRETTY},
+     * leaves it as-is otherwise. Shared by every method that assembles a complete statement outside
+     * {@link #sql(SqlFragment)} itself (currently {@link #pagedSeekStatement}), so formatting is applied in
+     * exactly one place.
+     */
+    private String applyFormat(String rendered) {
+        return format == SqlFormat.PRETTY ? SqlFormatter.format(rendered) : rendered;
+    }
+
     /** Renders {@code fragment}, then formats when {@link SqlFormat#PRETTY}. */
     public String sql(SqlFragment fragment) {
         Objects.requireNonNull(fragment, "fragment");
-        String rendered = fragment.render(dialect);
-        return format == SqlFormat.PRETTY ? SqlFormatter.format(rendered) : rendered;
+        return applyFormat(fragment.render(dialect));
     }
 
     /** Compiles then renders a repository statement. */
@@ -82,7 +91,7 @@ public final class SqlBuilder {
                                      List<String> aggregateExpressions, String rootTable,
                                      Window.ParameterNames names) {
         if (terms.isEmpty()) {
-            return shell.render(dialect) + renderOrderBy(orderByTerms, ascending);
+            return applyFormat(shell.render(dialect) + renderOrderBy(orderByTerms, ascending));
         }
         String guard = "(:" + names.cursor(0) + " IS NULL OR ";
         if (aggregateExpressions == null || aggregateExpressions.isEmpty()) {
@@ -91,7 +100,7 @@ public final class SqlBuilder {
                         + shell);
             }
             String seek = guard + SeekClause.render(terms, ascending, forward, names) + ")";
-            return query.and(seek).render(dialect) + renderOrderBy(orderByTerms, ascending);
+            return applyFormat(query.and(seek).render(dialect) + renderOrderBy(orderByTerms, ascending));
         }
         String innerAlias = "inner_";
         List<String> aliasedSeek = new java.util.ArrayList<>(terms.size());
@@ -108,9 +117,9 @@ public final class SqlBuilder {
                 aliasedOrderBy.add(repoint(orderByTerms.get(i), rootTable, innerAlias));
             }
         }
-        return "SELECT " + innerAlias + ".* FROM (" + shell.render(dialect) + ") AS " + innerAlias + " WHERE "
-                + guard + SeekClause.render(aliasedSeek, ascending, forward, names) + ")"
-                + renderOrderBy(aliasedOrderBy, ascending);
+        return applyFormat("SELECT " + innerAlias + ".* FROM (" + shell.render(dialect) + ") AS " + innerAlias
+                + " WHERE " + guard + SeekClause.render(aliasedSeek, ascending, forward, names) + ")"
+                + renderOrderBy(aliasedOrderBy, ascending));
     }
 
     private static String renderOrderBy(List<String> terms, List<Boolean> ascending) {

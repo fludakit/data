@@ -10,6 +10,7 @@ import io.github.fludakit.data.processor.writer.RepositoryWriter;
 import io.github.fludakit.data.processor.writer.RowMapperWriter;
 import io.github.fludakit.data.sql.H2Dialect;
 import io.github.fludakit.data.sql.SqlDialect;
+import io.github.fludakit.data.sql.SqlFormat;
 
 import javax.annotation.processing.AbstractProcessor;
 import javax.annotation.processing.Filer;
@@ -35,7 +36,7 @@ import java.util.Set;
     "io.github.fludakit.data.annotation.ValueObject",
     "io.github.fludakit.data.annotation.AggregateRoot"
 })
-@SupportedOptions("fluda.dialect")
+@SupportedOptions({"fluda.dialect", "fluda.sqlFormat"})
 public class RepositoryProcessor extends AbstractProcessor {
 
     private Diagnostics diagnostics;
@@ -43,6 +44,7 @@ public class RepositoryProcessor extends AbstractProcessor {
     private Elements elements;
     private Filer filer;
     private SqlDialect dialect;
+    private SqlFormat sqlFormat;
 
     // Pipeline stages: created once in init() and reused for every round. They hold only
     // compiler utilities, the dialect, Diagnostics and the two compilation-wide graphs, plus
@@ -73,11 +75,12 @@ public class RepositoryProcessor extends AbstractProcessor {
         this.elements = processingEnv.getElementUtils();
         this.filer = processingEnv.getFiler();
         this.dialect = resolveDialect(processingEnv.getOptions().get("fluda.dialect"));
+        this.sqlFormat = resolveSqlFormat(processingEnv.getOptions().get("fluda.sqlFormat"));
         this.typeScanner = new TypeDefinitionScanner(types, elements, diagnostics, typeGraph);
         this.rowMapperWriter = new RowMapperWriter(elements, filer, diagnostics);
         this.metamodelWriter = new MetamodelWriter(filer, diagnostics);
         this.repositoryScanner = new RepositoryScanner(types, elements, diagnostics, typeGraph, repositoryGraph);
-        this.memberEmitter = new RepositoryMemberEmitter(types, elements, dialect, diagnostics);
+        this.memberEmitter = new RepositoryMemberEmitter(types, elements, dialect, sqlFormat, diagnostics);
         this.repositoryWriter = new RepositoryWriter(filer, diagnostics);
     }
 
@@ -126,5 +129,20 @@ public class RepositoryProcessor extends AbstractProcessor {
     private SqlDialect resolveDialect(String option) {
         if ("postgresql".equalsIgnoreCase(option)) return io.github.fludakit.data.sql.PostgreSqlDialect.INSTANCE;
         return H2Dialect.INSTANCE;
+    }
+
+    /**
+     * Resolves {@code -Afluda.sqlFormat}: unset or "compact" keeps today's single-line SQL (the
+     * default, strictly backward-compatible); "pretty" turns on the clause-per-line layout for
+     * every generated SQL constant. Any other value is a located build-time error rather than a
+     * silent fallback — a misspelled option (e.g. "Pretty", "pretty ") must not pass compilation
+     * unnoticed.
+     */
+    private SqlFormat resolveSqlFormat(String option) {
+        if (option == null || "compact".equalsIgnoreCase(option)) return SqlFormat.COMPACT;
+        if ("pretty".equalsIgnoreCase(option)) return SqlFormat.PRETTY;
+        diagnostics.error("fluda.sqlFormat must be 'pretty' or 'compact' (default when unset); got '"
+                + option + "'", null);
+        return SqlFormat.COMPACT;
     }
 }

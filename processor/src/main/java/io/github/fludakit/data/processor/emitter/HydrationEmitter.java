@@ -10,6 +10,7 @@ import io.github.fludakit.data.processor.context.RepositoryContext;
 import io.github.fludakit.data.processor.writer.RowMapperWriter;
 import io.github.fludakit.data.sql.SqlBuilder;
 import io.github.fludakit.data.sql.SqlDialect;
+import io.github.fludakit.data.sql.SqlFormat;
 
 import javax.lang.model.element.Modifier;
 import java.util.ArrayList;
@@ -32,9 +33,11 @@ import java.util.List;
 final class HydrationEmitter {
 
     private final SqlDialect dialect;
+    private final SqlFormat format;
 
-    HydrationEmitter(SqlDialect dialect) {
+    HydrationEmitter(SqlDialect dialect, SqlFormat format) {
         this.dialect = dialect;
+        this.format = format;
     }
 
     /**
@@ -150,6 +153,7 @@ final class HydrationEmitter {
         // Build SELECT SQL for children by parent FK
         SqlBuilder sb = new SqlBuilder(childEntity);
         sb.dialect(dialect);
+        sb.format(format);
         String selectSql = sb.selectByFk(childEntity.tableName(), ec.fkColumn(), "parentId",
                 sb.rowMapperProjection(childEntity, false));
         String constName = ctx.registerConstant("HYDRATE_" + ec.name().toUpperCase(), selectSql);
@@ -189,6 +193,7 @@ final class HydrationEmitter {
         // Build SELECT SQL for elements by parent FK
         SqlBuilder sb = new SqlBuilder(ctx.entity());
         sb.dialect(dialect);
+        sb.format(format);
         String selectSql = sb.selectByFk(ec.childTable(), ec.fkColumn(), "parentId", "");
         String constName = ctx.registerConstant("HYDRATE_" + ec.name().toUpperCase(), selectSql);
 
@@ -246,6 +251,7 @@ final class HydrationEmitter {
         // Build SELECT SQL for the child by ID
         SqlBuilder sb = new SqlBuilder(childEntity);
         sb.dialect(dialect);
+        sb.format(format);
         String selectSql = sb.selectByFk(childEntity.tableName(), childEntity.idColumn(), "childId",
                 sb.rowMapperProjection(childEntity, true));
         String constName = ctx.registerConstant("HYDRATE_" + assoc.name().toUpperCase(), selectSql);

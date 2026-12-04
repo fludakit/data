@@ -51,6 +51,12 @@ class SqlBuilderSeekClauseTest {
         return new SqlBuilder(WIDGET);
     }
 
+    /** Same entity, but {@link SqlFormat#PRETTY}: pagedSeekStatement must apply the SAME shared format
+     * helper every other SqlBuilder method already goes through, not stay compact regardless of it. */
+    private static SqlBuilder prettyBuilder() {
+        return new SqlBuilder(WIDGET).format(SqlFormat.PRETTY);
+    }
+
     /** {@code SELECT projection FROM "widget"} with {@code where}, each conjunct joined by its own connector. */
     private static SqlFragment.Query widget(String projection, SqlFragment.Conjunct... where) {
         SqlFragment.Query.Builder shell = SqlFragment.Query.builder().table("widget").projection(projection);
@@ -359,5 +365,71 @@ class SqlBuilderSeekClauseTest {
         assertThat(stmt).isEqualTo(shell + " AND (:_cursor0 IS NULL OR ((\"name\" > :_cursor0)"
                 + " OR ((\"name\" = :_cursor0 OR (\"name\" IS NULL AND :_cursor0 IS NULL))"
                 + " AND \"id\" > :cursor1))) ORDER BY \"name\" ASC, \"id\" ASC");
+    }
+
+    @Test
+    void pagedSeekStatementAppliesPrettyFormatToTheUnwrappedBranch() {
+        // The plain seek-onto-criteria branch (no to-many aggregate) must go through the same
+        // shared format helper every other SqlBuilder method already applies, not stay compact
+        // regardless of the SqlBuilder's own format field.
+        String stmt = prettyBuilder().pagedSeekStatement(widget("\"id\", \"name\""),
+                List.of("\"name\""), List.of(true), true, List.of("\"name\""), null, null, FREE);
+        assertThat(stmt).isEqualTo("SELECT \"id\", \"name\"\n"
+                + "FROM \"widget\"\n"
+                + "WHERE (:cursor0 IS NULL OR ((\"name\" > :cursor0)))\n"
+                + "ORDER BY \"name\" ASC");
+    }
+
+    @Test
+    void pagedSeekStatementAppliesPrettyFormatToTheDerivedTableBranch() {
+        // The to-many derived-table wrap is the exact gap this closes: it used to call
+        // shell.render(dialect) directly, bypassing the SqlBuilder's own format field entirely,
+        // so the CURSOR_... constant stayed compact even under SqlFormat.PRETTY.
+        String shell = "SELECT \"id\", \"status\" FROM \"orders\""
+                + " LEFT JOIN \"lines\" AS lines_ ON lines_.\"order_id\" = \"orders\".\"id\"";
+        String aggregate = "(SELECT MIN(\"lines_.\"product\") FROM \"lines\" \"lines\""
+                + " WHERE \"lines\".\"order_id\" = \"orders\".\"id\")";
+        String stmt = prettyBuilder().pagedSeekStatement(new SqlFragment.Opaque(shell),
+                List.of(aggregate, "\"orders\".\"id\""), List.of(true, true), true,
+                List.of("\"agg_0\"", "\"orders\".\"id\""), List.of(aggregate), "\"orders\"", FREE);
+        assertThat(stmt).isEqualTo("SELECT inner_.*\n"
+                + "FROM (SELECT \"id\", \"status\"\n"
+                + "    FROM \"orders\"\n"
+                + "    LEFT\n"
+                + "    JOIN \"lines\" AS lines_ ON lines_.\"order_id\" = \"orders\".\"id\") AS inner_\n"
+                + "WHERE (:cursor0 IS NULL OR ((inner_.\"agg_0\" > :cursor0)"
+                + " OR ((inner_.\"agg_0\" = :cursor0 OR (inner_.\"agg_0\" IS NULL AND :cursor0 IS NULL))"
+                + " AND inner_.\"id\" > :cursor1)))\n"
+                + "ORDER BY inner_.\"agg_0\" ASC, inner_.\"id\" ASC");
+    }
+
+    @Test
+    void pagedSeekStatementWithoutTermsAppliesPrettyFormatToo() {
+        // The terms.isEmpty() early return (no seek at all — a cursor finder with no sort keys
+        // never happens in practice, but the branch exists and must honour format like the others).
+        String stmt = prettyBuilder().pagedSeekStatement(widget("\"id\", \"name\""),
+                List.of(), List.of(), true, List.of(), null, null, FREE);
+        assertThat(stmt).isEqualTo("SELECT \"id\", \"name\"\nFROM \"widget\"");
+    }
+
+    @Test
+    void pagedSeekStatementCompactOutputIsUnaffectedByTheFormatFix() {
+        // The default SqlBuilder (SqlFormat.COMPACT) must still render byte-identical single-line
+        // SQL for every branch — the fix only adds a PRETTY path, it must not change compact output.
+        String unwrapped = byIdSeek(widget("\"id\""));
+        assertThat(unwrapped).doesNotContain("\n");
+        String shell = "SELECT \"id\", \"status\" FROM \"orders\""
+                + " LEFT JOIN \"lines\" AS lines_ ON lines_.\"order_id\" = \"orders\".\"id\"";
+        String aggregate = "(SELECT MIN(\"lines_.\"product\") FROM \"lines\" \"lines\""
+                + " WHERE \"lines\".\"order_id\" = \"orders\".\"id\")";
+        String derived = builder().pagedSeekStatement(new SqlFragment.Opaque(shell),
+                List.of(aggregate, "\"orders\".\"id\""), List.of(true, true), true,
+                List.of("\"agg_0\"", "\"orders\".\"id\""), List.of(aggregate), "\"orders\"", FREE);
+        assertThat(derived).doesNotContain("\n");
+        assertThat(derived).isEqualTo("SELECT inner_.* FROM (" + shell + ") AS inner_"
+                + " WHERE (:cursor0 IS NULL OR ((inner_.\"agg_0\" > :cursor0)"
+                + " OR ((inner_.\"agg_0\" = :cursor0 OR (inner_.\"agg_0\" IS NULL AND :cursor0 IS NULL))"
+                + " AND inner_.\"id\" > :cursor1)))"
+                + " ORDER BY inner_.\"agg_0\" ASC, inner_.\"id\" ASC");
     }
 }

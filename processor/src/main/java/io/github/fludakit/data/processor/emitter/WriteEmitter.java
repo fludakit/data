@@ -17,6 +17,7 @@ import io.github.fludakit.data.query.QueryDefinition;
 import io.github.fludakit.data.query.ResultKind;
 import io.github.fludakit.data.sql.SqlBuilder;
 import io.github.fludakit.data.sql.SqlDialect;
+import io.github.fludakit.data.sql.SqlFormat;
 import io.github.fludakit.data.sql.UpsertForm;
 
 import java.util.ArrayList;
@@ -41,6 +42,7 @@ import javax.lang.model.util.Types;
 final class WriteEmitter {
 
     private final SqlDialect dialect;
+    private final SqlFormat format;
     private final Types types;
     private final DeclaredType baseRepositoryType;
     private final DeclaredType repositoryOwnType;
@@ -50,14 +52,15 @@ final class WriteEmitter {
     private static final ClassName GENERATED_KEY_HOLDER =
             ClassName.get("io.github.fludakit.jdbc.support", "GeneratedKeyHolder");
 
-    WriteEmitter(SqlDialect dialect, Types types, Elements elements,
+    WriteEmitter(SqlDialect dialect, SqlFormat format, Types types, Elements elements,
                         DeclaredType baseRepositoryType, DeclaredType repositoryOwnType) {
         this.dialect = dialect;
+        this.format = format;
         this.types = types;
         this.baseRepositoryType = baseRepositoryType;
         this.repositoryOwnType = repositoryOwnType;
         this.bindings = new Bindings(elements);
-        this.cascades = new Cascades(dialect, this.bindings);
+        this.cascades = new Cascades(dialect, format, this.bindings);
     }
 
     private DeclaredType resolveTypeFor(ExecutableElement method) {
@@ -115,10 +118,12 @@ final class WriteEmitter {
         if (hasUpsert) {
             SqlBuilder sb = new SqlBuilder(entity);
             sb.dialect(dialect);
+            sb.format(format);
             upsertSql = sb.upsert();
         } else {
             SqlBuilder sb = new SqlBuilder(entity);
             sb.dialect(dialect);
+            sb.format(format);
             upsertSql = sb.update();
         }
         String upsertConstName = ctx.registerConstant(
@@ -126,6 +131,7 @@ final class WriteEmitter {
 
         SqlBuilder insertSb = new SqlBuilder(entity);
         insertSb.dialect(dialect);
+        insertSb.format(format);
         String insertConstName = ctx.registerConstant("INSERT", insertSb.insert(false));
 
         CodeBlock.Builder body = CodeBlock.builder();
@@ -181,6 +187,7 @@ final class WriteEmitter {
 
         SqlBuilder sb = new SqlBuilder(entity);
         sb.dialect(dialect);
+        sb.format(format);
         String insertWithoutId = ctx.registerConstant("INSERT", sb.insert(false));
         String insertWithId = ctx.registerConstant("INSERT_WITH_ID", sb.insert(true));
 
@@ -234,6 +241,7 @@ final class WriteEmitter {
 
         SqlBuilder sb = new SqlBuilder(entity);
         sb.dialect(dialect);
+        sb.format(format);
         String constName = ctx.registerConstant("UPDATE", sb.update());
 
         CodeBlock.Builder body = CodeBlock.builder();
@@ -266,6 +274,7 @@ final class WriteEmitter {
 
         SqlBuilder sb = new SqlBuilder(entity);
         sb.dialect(dialect);
+        sb.format(format);
         String constName = ctx.registerConstant("DELETE", sb.deleteById());
 
         String entityVar = method.parameters().isEmpty() ? "entity"
@@ -289,6 +298,7 @@ final class WriteEmitter {
         TypeDefinition entity = ctx.entity();
         SqlBuilder sqlBuilder = new SqlBuilder(entity);
         sqlBuilder.dialect(dialect);
+        sqlBuilder.format(format);
         String sql = sqlBuilder.sql(method.query());
         String constName = ctx.registerConstant(method.sqlConstantBase(), sql);
 
@@ -346,10 +356,12 @@ final class WriteEmitter {
     private static final class Cascades {
 
         private final SqlDialect dialect;
+        private final SqlFormat format;
         private final Bindings bindings;
 
-        Cascades(SqlDialect dialect, Bindings bindings) {
+        Cascades(SqlDialect dialect, SqlFormat format, Bindings bindings) {
             this.dialect = dialect;
+            this.format = format;
             this.bindings = bindings;
         }
 
@@ -366,6 +378,7 @@ final class WriteEmitter {
 
             SqlBuilder childSb = new SqlBuilder(childEntity);
             childSb.dialect(dialect);
+            childSb.format(format);
             TypeDefinition.Prop.Id childIdProp = childEntity.id();
             String childIdTypeFqn = childIdProp != null ? childIdProp.javaType() : "java.lang.Long";
             String childInsertSql = childSb.insert(false);
@@ -446,6 +459,7 @@ final class WriteEmitter {
 
             SqlBuilder childSb = new SqlBuilder(childEntity);
             childSb.dialect(dialect);
+            childSb.format(format);
             String childUpdateSql = childSb.update();
             String childUpdateConst = ctx.registerConstant(
                     "CASCADE_UPDATE_" + assoc.name().toUpperCase(), childUpdateSql);
@@ -484,6 +498,7 @@ final class WriteEmitter {
 
             SqlBuilder childSb = new SqlBuilder(childEntity);
             childSb.dialect(dialect);
+            childSb.format(format);
             TypeDefinition.Prop.Id childIdProp = childEntity.id();
             String childIdTypeFqn = childIdProp != null ? childIdProp.javaType() : "java.lang.Long";
             String childInsertSql = childSb.insert(false);
@@ -561,6 +576,7 @@ final class WriteEmitter {
                     && step.target() instanceof TypeDefinition.Entity childEntity) {
                 SqlBuilder childSb = new SqlBuilder(childEntity);
                 childSb.dialect(dialect);
+                childSb.format(format);
                 String deleteSql = childSb.deleteByFk(childEntity.tableName(), ec.fkColumn());
                 String deleteConst = ctx.registerConstant("EC_COLL_DELETE_" + ec.name().toUpperCase(), deleteSql);
                 return CodeBlock.builder().add("$L.sql($L).param($S, $L).update()",
@@ -593,6 +609,7 @@ final class WriteEmitter {
 
             SqlBuilder childSb = new SqlBuilder(ctx.entity());
             childSb.dialect(dialect);
+            childSb.format(format);
             String insertSql = childSb.insertColumns(ec.childTable(), columns, params);
             String insertConst = ctx.registerConstant("EC_INSERT_" + ec.name().toUpperCase(), insertSql);
 
@@ -657,6 +674,7 @@ final class WriteEmitter {
                                   String parentIdExpr, LocalNames locals) {
             SqlBuilder lifecycle = new SqlBuilder(ctx.entity());
             lifecycle.dialect(dialect);
+            lifecycle.format(format);
 
             for (CascadeStep step : plan.steps()) {
                 if (step.mode() != CascadeMode.CASCADE_DELETE
@@ -711,6 +729,7 @@ final class WriteEmitter {
                 }
                 SqlBuilder childSql = new SqlBuilder(childEntity);
                 childSql.dialect(dialect);
+                childSql.format(format);
                 String deleteSql = childSql.deleteById();
                 String deleteConst = ctx.registerConstant("CASCADE_DELETE_" + assoc.name().toUpperCase(), deleteSql);
                 String childIdVar = locals.name("childId_" + assoc.name());

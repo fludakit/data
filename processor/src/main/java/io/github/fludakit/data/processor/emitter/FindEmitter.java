@@ -21,6 +21,7 @@ import io.github.fludakit.data.query.SortSpec;
 import io.github.fludakit.data.query.Window;
 import io.github.fludakit.data.sql.SqlBuilder;
 import io.github.fludakit.data.sql.SqlDialect;
+import io.github.fludakit.data.sql.SqlFormat;
 import io.github.fludakit.data.sql.SqlFragment;
 
 import javax.lang.model.element.ExecutableElement;
@@ -54,6 +55,7 @@ final class FindEmitter {
     private static final ClassName VALUE_ACCESS = ClassName.get("io.github.fludakit.data.metadata", "ValueReader");
 
     private final SqlDialect dialect;
+    private final SqlFormat format;
     private final Types types;
     private final DeclaredType baseRepositoryType;
     private final DeclaredType repositoryOwnType;
@@ -62,14 +64,16 @@ final class FindEmitter {
     private final OffsetPageEmitter offsetPages;
     private final CursorPageEmitter cursorPages;
 
-    FindEmitter(SqlDialect dialect, Types types, DeclaredType baseRepositoryType, DeclaredType repositoryOwnType) {
+    FindEmitter(SqlDialect dialect, SqlFormat format, Types types, DeclaredType baseRepositoryType,
+                DeclaredType repositoryOwnType) {
         this.dialect = dialect;
+        this.format = format;
         this.types = types;
         this.baseRepositoryType = baseRepositoryType;
         this.repositoryOwnType = repositoryOwnType;
-        this.selectSql = new SelectSql(dialect);
-        this.offsetPages = new OffsetPageEmitter(dialect, selectSql);
-        this.cursorPages = new CursorPageEmitter(dialect, selectSql);
+        this.selectSql = new SelectSql(dialect, format);
+        this.offsetPages = new OffsetPageEmitter(dialect, format, selectSql);
+        this.cursorPages = new CursorPageEmitter(dialect, format, selectSql);
     }
 
     /**
@@ -196,7 +200,7 @@ final class FindEmitter {
                 ParamBindingCode.append(body, method);
                 body.add("    .query(new $T())\n", rowMapperType);
                 body.add("    .list();\n");
-                emitHydrationCall(dialect, body, ResultKind.LIST, ctx, result);
+                emitHydrationCall(dialect, format, body, ResultKind.LIST, ctx, result);
                 body.add("return $L.stream();", result);
             } else {
                 body.add("var $L = $L\n", result, locals.jdbcClient());
@@ -206,7 +210,7 @@ final class FindEmitter {
                 body.add("    .query(new $T())\n", rowMapperType);
                 emitTerminal(body, method.resultKind(), ctx);
                 body.add(";\n");
-                emitHydrationCall(dialect, body, method.resultKind(), ctx, result);
+                emitHydrationCall(dialect, format, body, method.resultKind(), ctx, result);
                 body.add("return $L;", result);
             }
         } else {
@@ -364,9 +368,9 @@ final class FindEmitter {
      * Emits the hydration call on the local {@code result} appropriate for the result kind, but only if the entity
      * has collections to hydrate.
      */
-    private static void emitHydrationCall(SqlDialect dialect, CodeBlock.Builder body, ResultKind resultKind,
-                                          RepositoryContext ctx, String result) {
-        HydrationEmitter hydrationEmitter = new HydrationEmitter(dialect);
+    private static void emitHydrationCall(SqlDialect dialect, SqlFormat format, CodeBlock.Builder body,
+                                          ResultKind resultKind, RepositoryContext ctx, String result) {
+        HydrationEmitter hydrationEmitter = new HydrationEmitter(dialect, format);
         if (!hydrationEmitter.hasCollectionsToHydrate(ctx.entity())) {
             return; // No hydration needed
         }
@@ -385,14 +389,17 @@ final class FindEmitter {
     private static final class SelectSql {
 
         private final SqlDialect dialect;
+        private final SqlFormat format;
 
-        SelectSql(SqlDialect dialect) {
+        SelectSql(SqlDialect dialect, SqlFormat format) {
             this.dialect = dialect;
+            this.format = format;
         }
 
         String buildSelectSql(RepositoryContext ctx, MethodContext method) {
             SqlBuilder sqlBuilder = new SqlBuilder(ctx.entity());
             sqlBuilder.dialect(dialect);
+            sqlBuilder.format(format);
         
             // Check if entity has composing associations that need JOIN projection
             List<TypeDefinition.Prop.Association> composingAssocs = getComposingAssociations(ctx.entity());
@@ -476,6 +483,7 @@ final class FindEmitter {
                                                       MethodContext method) {
             SqlBuilder sqlBuilder = new SqlBuilder(ctx.entity());
             sqlBuilder.dialect(dialect);
+            sqlBuilder.format(format);
         
             // Build JoinEdge.ToOne objects for each composing association
             List<JoinEdge> joinEdges = new ArrayList<>();
@@ -540,6 +548,7 @@ final class FindEmitter {
         
             SqlBuilder sqlBuilder = new SqlBuilder(ctx.entity());
             sqlBuilder.dialect(dialect);
+            sqlBuilder.format(format);
 
             // Empty sorts — ORDER BY is spliced at runtime from the Order parameter.
             return sqlBuilder.sql(selectShellUnordered(method));
@@ -548,12 +557,14 @@ final class FindEmitter {
         String buildCountSql(RepositoryContext ctx, MethodContext method) {
             SqlBuilder sqlBuilder = new SqlBuilder(ctx.entity());
             sqlBuilder.dialect(dialect);
+            sqlBuilder.format(format);
             return sqlBuilder.sql(countDefinition(method));
         }
 
         String buildExistsSql(RepositoryContext ctx, MethodContext method) {
             SqlBuilder sqlBuilder = new SqlBuilder(ctx.entity());
             sqlBuilder.dialect(dialect);
+            sqlBuilder.format(format);
             return sqlBuilder.sql(existsDefinition(method));
         }
     }
@@ -564,10 +575,12 @@ final class FindEmitter {
     private static final class OffsetPageEmitter {
 
         private final SqlDialect dialect;
+        private final SqlFormat format;
         private final SelectSql select;
 
-        OffsetPageEmitter(SqlDialect dialect, SelectSql select) {
+        OffsetPageEmitter(SqlDialect dialect, SqlFormat format, SelectSql select) {
             this.dialect = dialect;
+            this.format = format;
             this.select = select;
         }
 
@@ -701,7 +714,7 @@ final class FindEmitter {
             // plus a runtime direction; relation paths render a pre-computed correlated aggregate
             // (MIN for ASC, MAX for DESC) whose direction is already embedded.
             Map<String, ColumnPlacement> orderPaths = collectDynamicOrderPaths(ctx.entity());
-            SqlBuilder sortSql = new SqlBuilder(ctx.entity()).dialect(dialect);
+            SqlBuilder sortSql = new SqlBuilder(ctx.entity()).dialect(dialect).format(format);
             body.add("        String $L = switch ($L) {\n", termVar, propVar);
             for (Map.Entry<String, ColumnPlacement> entry : orderPaths.entrySet()) {
                 String path = entry.getKey();
@@ -818,10 +831,12 @@ final class FindEmitter {
     private static final class CursorPageEmitter {
 
         private final SqlDialect dialect;
+        private final SqlFormat format;
         private final SelectSql select;
 
-        CursorPageEmitter(SqlDialect dialect, SelectSql select) {
+        CursorPageEmitter(SqlDialect dialect, SqlFormat format, SelectSql select) {
             this.dialect = dialect;
+            this.format = format;
             this.select = select;
         }
 
@@ -847,6 +862,7 @@ final class FindEmitter {
 
             SqlBuilder sqlBuilder = new SqlBuilder(entity);
             sqlBuilder.dialect(dialect);
+            sqlBuilder.format(format);
             QueryDefinition.Read shell = selectShellUnordered(method);
             SqlBuilder.CursorProjection projection = cursorProjection(entity, sqlBuilder, shell, sorts, hydration);
             // No projection: unpaged, unordered shell; seek and order are spliced below

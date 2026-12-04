@@ -7,6 +7,7 @@ import io.github.fludakit.data.processor.context.CascadePlan.CascadeMode;
 import io.github.fludakit.data.processor.context.CascadePlan.CascadeStep;
 import io.github.fludakit.data.processor.context.RepositoryContext;
 import io.github.fludakit.data.sql.H2Dialect;
+import io.github.fludakit.data.sql.SqlFormat;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -24,7 +25,7 @@ class WriteEmitterCascadeTest {
     /** The paths under test never resolve a type or a repository method, so they need no
      *  {@code Types}, {@code Elements} or repository types. */
     private static WriteEmitter emitter() {
-        return new WriteEmitter(H2Dialect.INSTANCE, null, null, null, null);
+        return new WriteEmitter(H2Dialect.INSTANCE, SqlFormat.COMPACT, null, null, null, null);
     }
 
     @Test

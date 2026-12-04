@@ -7,6 +7,7 @@ import io.github.fludakit.data.processor.context.MethodContext;
 import io.github.fludakit.data.processor.context.RepositoryContext;
 import io.github.fludakit.data.processor.support.Diagnostics;
 import io.github.fludakit.data.sql.SqlDialect;
+import io.github.fludakit.data.sql.SqlFormat;
 
 import javax.lang.model.element.TypeElement;
 import javax.lang.model.type.DeclaredType;
@@ -25,12 +26,15 @@ public final class RepositoryMemberEmitter {
     private final Types types;
     private final Elements elements;
     private final SqlDialect dialect;
+    private final SqlFormat format;
     private final Diagnostics diagnostics;
 
-    public RepositoryMemberEmitter(Types types, Elements elements, SqlDialect dialect, Diagnostics diagnostics) {
+    public RepositoryMemberEmitter(Types types, Elements elements, SqlDialect dialect, SqlFormat format,
+                                   Diagnostics diagnostics) {
         this.types = types;
         this.elements = elements;
         this.dialect = dialect;
+        this.format = format;
         this.diagnostics = diagnostics;
     }
 
@@ -64,7 +68,7 @@ public final class RepositoryMemberEmitter {
     }
 
     private void emitFinders(RepositoryContext ctx, DeclaredType baseRepositoryType, DeclaredType repositoryOwnType) {
-        FindEmitter findEmitter = new FindEmitter(dialect, types, baseRepositoryType, repositoryOwnType);
+        FindEmitter findEmitter = new FindEmitter(dialect, format, types, baseRepositoryType, repositoryOwnType);
         for (MethodContext mc : ctx.methods()) {
             emitGuarded(ctx, mc, () -> findEmitter.emit(ctx, mc));
         }
@@ -80,7 +84,8 @@ public final class RepositoryMemberEmitter {
 
     private void emitWriteMethods(RepositoryContext ctx, DeclaredType baseRepositoryType,
                                   DeclaredType repositoryOwnType) {
-        WriteEmitter writeEmitter = new WriteEmitter(dialect, types, elements, baseRepositoryType, repositoryOwnType);
+        WriteEmitter writeEmitter = new WriteEmitter(dialect, format, types, elements, baseRepositoryType,
+                repositoryOwnType);
         for (MethodContext mc : ctx.methods()) {
             emitGuarded(ctx, mc, () -> writeEmitter.emit(ctx, mc));
         }
@@ -105,7 +110,7 @@ public final class RepositoryMemberEmitter {
     }
 
     private void emitHydrationMethods(RepositoryContext ctx, TypeDefinition entityMapping) {
-        HydrationEmitter hydrationEmitter = new HydrationEmitter(dialect);
+        HydrationEmitter hydrationEmitter = new HydrationEmitter(dialect, format);
         if (hydrationEmitter.hasCollectionsToHydrate(entityMapping)) {
             MethodSpec hydrateMethod = hydrationEmitter.emitHydrate(ctx);
             if (hydrateMethod != null) {

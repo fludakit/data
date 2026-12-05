@@ -366,9 +366,10 @@ class CursorSeekEmissionTest {
         assertTrue(body.contains("List<String> sortPaths = Arrays.asList(\"tags.label\", \"lines.product\", \"id\");"
                         + " List<Boolean> sortDirs = Arrays.asList(false, true, true);"),
                 "the cursor keys must follow the sort order:" + System.lineSeparator() + body);
-        assertTrue(body.contains(".map(tagsi -> ((twomany.Tag) tagsi).getLabel()).toList();"
-                        + " yield values.isEmpty() ? null : values.stream().max(java.util.Comparator.naturalOrder())"),
-                "the tags key must be the MAX the descending SQL aggregate compares:" + System.lineSeparator() + body);
+        assertTrue(body.contains("yield ((List<?>) v0).stream().map(tagsi -> ((twomany.Tag) tagsi).getLabel())"
+                        + ".toList();"),
+                "the tags key must be the raw per-row list that CursorKeys.edgeOf (not the generated code)"
+                        + " reduces to the MAX for the descending sort:" + System.lineSeparator() + body);
     }
 
     @Test
@@ -515,12 +516,14 @@ class CursorSeekEmissionTest {
         assertTrue(body.contains("List<String> sortPaths = Arrays.asList(\"stops.slot.startsAt\","
                         + " \"lines.productName\", \"id\");"),
                 "the cursor keys keep the declared property paths:" + System.lineSeparator() + body);
-        assertTrue(body.contains(".map(stopsi -> ((camelcol.Stop) stopsi).getSlot().getStartsAt()).toList();"
-                        + " yield values.isEmpty() ? null : values.stream().min(java.util.Comparator.naturalOrder())"),
-                "the stops key must be read through the Java getters:" + System.lineSeparator() + body);
-        assertTrue(body.contains(".map(linesi -> ((camelcol.Line) linesi).getProductName()).toList();"
-                        + " yield values.isEmpty() ? null : values.stream().max(java.util.Comparator.naturalOrder())"),
-                "the lines key must be read through the Java getter:" + System.lineSeparator() + body);
+        assertTrue(body.contains("yield ((List<?>) v0).stream().map(stopsi -> ((camelcol.Stop) stopsi).getSlot()"
+                        + ".getStartsAt()).toList();"),
+                "the stops key must be read through the Java getters, as the raw list CursorKeys.edgeOf"
+                        + " reduces:" + System.lineSeparator() + body);
+        assertTrue(body.contains("yield ((List<?>) v0).stream().map(linesi -> ((camelcol.Line) linesi)"
+                        + ".getProductName()).toList();"),
+                "the lines key must be read through the Java getter, as the raw list CursorKeys.edgeOf"
+                        + " reduces:" + System.lineSeparator() + body);
     }
 
     @Test
@@ -673,10 +676,10 @@ class CursorSeekEmissionTest {
         assertTrue(body.indexOf("hydrateList(content);") < body.indexOf("List<String> sortPaths"),
                 "the collection must be hydrated before the cursor keys are read back from it:"
                         + System.lineSeparator() + body);
-        assertTrue(body.contains(".map(tagsi -> ((elemonly.Tag) tagsi).getLabel()).toList();"
-                        + " yield values.isEmpty() ? null : values.stream().min(java.util.Comparator.naturalOrder())"),
-                "the tags key must still be read through the Java getter, now against a hydrated list:"
-                        + System.lineSeparator() + body);
+        assertTrue(body.contains("yield ((List<?>) v0).stream().map(tagsi -> ((elemonly.Tag) tagsi).getLabel())"
+                        + ".toList();"),
+                "the tags key must still be read through the Java getter, now against a hydrated list,"
+                        + " as the raw list CursorKeys.edgeOf reduces:" + System.lineSeparator() + body);
     }
 
     @Test

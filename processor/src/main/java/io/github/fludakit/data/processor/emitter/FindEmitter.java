@@ -30,9 +30,11 @@ import javax.lang.model.type.DeclaredType;
 import javax.lang.model.util.Types;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Generates method implementations for finder, count, exists, and {@code @Query} methods.
@@ -710,25 +712,19 @@ final class FindEmitter {
             // String prop = sort.property();
             body.addStatement("        String $L = $L.property()", propVar, sortVar);
 
-            // Compile-time switch over every resolvable sort path: local paths render their column
-            // plus a runtime direction; relation paths render a pre-computed correlated aggregate
-            // (MIN for ASC, MAX for DESC) whose direction is already embedded.
+            // One OrderTerm classified per sortable path (what rendering shape it needs: a single
+            // string with an embedded runtime ternary, or two precomputed strings picked between at
+            // runtime), then each term renders its own switch-case arm - classification kept apart
+            // from rendering, instead of one loop that decides the shape and emits its code for every
+            // path in the same breath.
             Map<String, ColumnPlacement> orderPaths = collectDynamicOrderPaths(ctx.entity());
             SqlBuilder sortSql = new SqlBuilder(ctx.entity()).dialect(dialect).format(format);
+            List<OrderTerm> terms = orderPaths.entrySet().stream()
+                    .map(entry -> OrderTerm.classify(entry.getKey(), entry.getValue(), sortSql))
+                    .toList();
             body.add("        String $L = switch ($L) {\n", termVar, propVar);
-            for (Map.Entry<String, ColumnPlacement> entry : orderPaths.entrySet()) {
-                String path = entry.getKey();
-                ColumnPlacement placement = entry.getValue();
-                if (placement.local()) {
-                    String column = placement.leaf().column();
-                    body.add("            case $S -> $S + ($L.isAscending() ? $S : $S);\n",
-                            path, column, sortVar, " ASC", " DESC");
-                } else {
-                    String asc = sortSql.aggregateSortTerm(placement, true);
-                    String desc = sortSql.aggregateSortTerm(placement, false);
-                    body.add("            case $S -> $L.isAscending() ? $S : $S;\n",
-                            path, sortVar, asc, desc);
-                }
+            for (OrderTerm term : terms) {
+                term.renderCase(body, sortVar);
             }
             body.add("            default -> null;\n");
             body.add("        };\n");
@@ -743,6 +739,58 @@ final class FindEmitter {
             body.add("    }\n");
             body.add("}\n");
             return sqlVar;
+        }
+
+        /**
+         * One dynamic {@code ORDER BY} path's render strategy, classified once by {@link #classify} from a
+         * {@link ColumnPlacement} alone, then rendered into its own {@code case $S -> ...;} arm by
+         * {@link #renderCase}: a strategy object per kind of placement, instead of one loop that both
+         * decides the kind and emits its code for every kind in the same breath.
+         *
+         * <p>Exactly two kinds exist, matching the two structurally different compile-time/runtime splits a
+         * placement can need: {@link Local}, a root-table column whose direction is a runtime ternary
+         * embedded INSIDE one SQL string ({@code column + (sort.isAscending() ? " ASC" : " DESC")}), and
+         * {@link Aggregate}, a relation path whose two whole correlated-subquery strings are precomputed at
+         * compile time (one {@code aggregateSortTerm} call per direction), with only the choice BETWEEN the
+         * two finished strings left to runtime. Both still render into the same {@code case} arm shape, so
+         * there is nothing to interface differently at the call site beyond the one {@code renderCase}
+         * method; {@code sortVar} is supplied there, not baked in at classification time, because it names a
+         * per-method local the classified term has no business knowing about.</p>
+         */
+        private sealed interface OrderTerm permits OrderTerm.Local, OrderTerm.Aggregate {
+
+            /** Appends this path's {@code case $S -> ...;} arm to the body of a {@code switch (prop)}. */
+            void renderCase(CodeBlock.Builder body, String sortVar);
+
+            /** Classifies {@code placement} into the term that knows how to render its own case arm. */
+            static OrderTerm classify(String path, ColumnPlacement placement, SqlBuilder sortSql) {
+                if (placement.local()) {
+                    return new Local(path, placement.leaf().column());
+                }
+                return new Aggregate(path, sortSql.aggregateSortTerm(placement, true),
+                        sortSql.aggregateSortTerm(placement, false));
+            }
+
+            /** A root-table column: one SQL string, with ASC/DESC decided by a runtime ternary inside it. */
+            record Local(String path, String column) implements OrderTerm {
+                @Override
+                public void renderCase(CodeBlock.Builder body, String sortVar) {
+                    body.add("            case $S -> $S + ($L.isAscending() ? $S : $S);\n",
+                            path, column, sortVar, " ASC", " DESC");
+                }
+            }
+
+            /**
+             * A relation path: both directions' correlated-subquery SQL precomputed, runtime only picks
+             * between the two finished strings.
+             */
+            record Aggregate(String path, String ascendingSql, String descendingSql) implements OrderTerm {
+                @Override
+                public void renderCase(CodeBlock.Builder body, String sortVar) {
+                    body.add("            case $S -> $L.isAscending() ? $S : $S;\n",
+                            path, sortVar, ascendingSql, descendingSql);
+                }
+            }
         }
 
         /**
@@ -895,7 +943,7 @@ final class FindEmitter {
             }
             body.addStatement("$T<$T> $L = new $T<>()", List.class, CURSOR, locals.name("cursors"), ArrayList.class);
             if (!keys.paths().isEmpty()) {
-                addCursorExtraction(body, entity, entityType, sorts, keys, locals);
+                addCursorExtraction(body, entity, entityType, keys, locals);
             }
             addTotalAndReturn(body, method, pageRequestParam, countConstName, locals);
 
@@ -949,7 +997,15 @@ final class FindEmitter {
         private static SortKeys sortKeys(TypeDefinition entity, List<SortSpec> sorts, boolean hasToManySort) {
             List<String> paths = new ArrayList<>();
             List<Boolean> ascending = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
             for (SortSpec sort : sorts) {
+                if (!seen.add(sort.property())) {
+                    // Two cases with the same literal path would collide in the generated ValueReader
+                    // switch (a javac "duplicate case label" error inside the generated file), so this
+                    // is rejected here instead, before anything is generated.
+                    throw new IllegalArgumentException("Cannot sort a cursor-paged read by '" + sort.property()
+                            + "' more than once");
+                }
                 paths.add(sort.property());
                 ascending.add(sort.ascending());
             }
@@ -1112,7 +1168,7 @@ final class FindEmitter {
 
         /** {@code sortPaths}, {@code sortDirs}, a {@code ValueReader} over the key paths, and one cursor per row. */
         private static void addCursorExtraction(CodeBlock.Builder body, TypeDefinition entity, ClassName entityType,
-                                                List<SortSpec> sorts, SortKeys keys, LocalNames locals) {
+                                                SortKeys keys, LocalNames locals) {
             String sortPathsVar = locals.name("sortPaths");
             String sortDirsVar = locals.name("sortDirs");
             String accessVar = locals.name("access");
@@ -1121,11 +1177,18 @@ final class FindEmitter {
             addAsList(body, String.class, sortPathsVar, "$S", keys.paths());
             addAsList(body, Boolean.class, sortDirsVar, "$L", keys.ascending());
 
+            // One classified access per key path (what kind of read this is), then each renders its own
+            // switch-case arm (how that kind reads) - classification kept apart from rendering, instead of one
+            // method that decides the kind and emits its code in the same breath.
+            List<CursorKeyAccess> accesses = keys.paths().stream()
+                    .map(path -> CursorKeyAccess.classify(entity, path))
+                    .toList();
+
             body.add("$T<$T> $L = ($L, $L) -> {\n", VALUE_ACCESS, entityType, accessVar, pathVar,
                     locals.name("entity"));
             body.add("    return switch ($L) {\n", pathVar);
-            for (String path : keys.paths()) {
-                addValueReaderCase(body, entity, sorts, path, locals);
+            for (CursorKeyAccess access : accesses) {
+                access.renderCase(body, locals);
             }
             body.add("        default -> throw new $T($S + $L);\n",
                     IllegalArgumentException.class, "Unknown path: ", pathVar);
@@ -1149,81 +1212,107 @@ final class FindEmitter {
             body.add(");\n");
         }
 
-        /** One {@code case} of the {@code ValueReader} switch: a getter, or the values along a collection path. */
-        private static void addValueReaderCase(CodeBlock.Builder body, TypeDefinition entity,
-                                               List<SortSpec> sorts, String path, LocalNames locals) {
-            String entityVar = locals.name("entity");
-            if (!path.contains(".")) {
-                body.add("        case $S -> $L.$L();\n", path, entityVar, getterName(path));
-                return;
-            }
-            String[] parts = path.split("\\.");
-            if (!entity.isToManyPath(path)) {
-                // Not rooted at a collection (embedded value object or to-one association): a plain
-                // chained getter, same as the single-property case above.
-                StringBuilder chain = new StringBuilder(entityVar);
-                for (String part : parts) {
-                    chain.append('.').append(getterName(part)).append("()");
-                }
-                body.add("        case $S -> $L;\n", path, chain.toString());
-                return;
-            }
-            String elementTypeName = resolveCollectionElementType(entity, parts[0]);
-            SortSpec matchingSort = sorts.stream().filter(s -> s.property().equals(path)).findFirst().orElse(null);
-            String itemVar = locals.name(parts[0] + "i");
-            String headVar = locals.name("v0");
-            String valuesVar = locals.name("values");
+        /**
+         * One cursor key path's read strategy, classified once by {@link #classify} from the entity and the path
+         * alone, then rendered into its own {@code case} arm by {@link #renderCase}: a strategy object per kind
+         * of path, instead of one method that both decides the kind and emits its code for every kind in the
+         * same breath.
+         *
+         * <p>Exactly two kinds exist: {@link Chain}, a getter chain that never crosses a collection (a root
+         * scalar is a getter chain of one, so the single- and multi-segment cases this replaces are one shape,
+         * not two), and {@link ToMany}, a path that crosses an entity or element collection. A {@link ToMany}
+         * access always yields the raw mapped list, matching {@code ValueReader}'s own contract ("a to-many path
+         * yields its value list"); {@code CursorKeys.forEntity}'s {@code edgeOf} is the only place in the
+         * codebase that reduces such a list to its MIN/MAX cursor edge, so that reduction is never duplicated
+         * here.</p>
+         */
+        private sealed interface CursorKeyAccess permits CursorKeyAccess.Chain, CursorKeyAccess.ToMany {
 
-            body.add("        case $S -> {\n", path);
-            body.add("            var $L = $L.$L();\n", headVar, entityVar, getterName(parts[0]));
-            body.add("            if ($L instanceof $T) {\n", headVar, List.class);
-            if (matchingSort != null) {
-                // A to-many sort reads the MIN/MAX element value, matching the SQL aggregate
-                if (elementTypeName != null) {
-                    body.add("                var $L = (($T<?>) $L).stream().map($L -> $L).toList();\n",
-                            valuesVar, List.class, headVar, itemVar, elementChain(elementTypeName, itemVar, parts));
-                    String aggCall = matchingSort.ascending()
-                            ? "$L.stream().min(java.util.Comparator.naturalOrder()).orElse(null)"
-                            : "$L.stream().max(java.util.Comparator.naturalOrder()).orElse(null)";
-                    body.add("                yield $L.isEmpty() ? null : " + aggCall + ";\n", valuesVar, valuesVar);
-                } else {
+            /** Appends this key's {@code case $S -> ...;} arm to the body of a {@code switch (path)}. */
+            void renderCase(CodeBlock.Builder body, LocalNames locals);
+
+            /** Classifies {@code path} on {@code entity} into the access that knows how to render itself. */
+            static CursorKeyAccess classify(TypeDefinition entity, String path) {
+                if (!path.contains(".") || !entity.isToManyPath(path)) {
+                    return new Chain(path, List.of(path.split("\\.")));
+                }
+                List<String> segments = List.of(path.split("\\."));
+                String elementTypeName = resolveCollectionElementType(entity, segments.getFirst());
+                return new ToMany(path, segments.getFirst(), elementTypeName,
+                        segments.subList(1, segments.size()));
+            }
+
+            /**
+             * The element type of the collection named {@code head}. {@code classify} only calls this once
+             * {@code entity.isToManyPath} has confirmed {@code head} is an entity or element collection property,
+             * and both carry a non-null {@code javaType()} (or, for the former, a non-null composed definition),
+             * so this never returns {@code null}.
+             */
+            private static String resolveCollectionElementType(TypeDefinition entity, String head) {
+                TypeDefinition.Prop prop = entity.findProperty(head);
+                if (prop instanceof TypeDefinition.Prop.EntityCollection ec) {
+                    return ec.definition() != null ? ec.definition().typeName() : ec.javaType();
+                }
+                return ((TypeDefinition.Prop.ElementCollection) prop).javaType();
+            }
+
+            /** The getter name for {@code name}: {@code getName}. */
+            private static String getterName(String name) {
+                return "get" + Character.toUpperCase(name.charAt(0)) + name.substring(1);
+            }
+
+            /**
+             * A getter chain that never crosses a collection: {@code entity.getX()} for a root scalar
+             * ({@code segments} holding its one name), or {@code entity.getX().getY()} for an embedded value
+             * object or a to-one association leaf.
+             */
+            record Chain(String path, List<String> segments) implements CursorKeyAccess {
+                @Override
+                public void renderCase(CodeBlock.Builder body, LocalNames locals) {
+                    StringBuilder chain = new StringBuilder(locals.name("entity"));
+                    for (String segment : segments) {
+                        chain.append('.').append(getterName(segment)).append("()");
+                    }
+                    body.add("        case $S -> $L;\n", path, chain.toString());
+                }
+            }
+
+            /**
+             * A to-many path: unwraps the collection, maps each element through the getter chain behind it, and
+             * yields the raw mapped list (see the class-level note on why this never pre-aggregates).
+             * {@code headSegment} is the collection property ({@code "lines"}); {@code elementSegments} are the
+             * property names read off each element ({@code "product"}, or {@code "slot", "startsAt"} for a
+             * nested embedded leaf).
+             */
+            record ToMany(String path, String headSegment, String elementTypeName, List<String> elementSegments)
+                    implements CursorKeyAccess {
+                @Override
+                public void renderCase(CodeBlock.Builder body, LocalNames locals) {
+                    String entityVar = locals.name("entity");
+                    String headVar = locals.name("v0");
+                    String itemVar = locals.name(headSegment + "i");
+                    body.add("        case $S -> {\n", path);
+                    body.add("            var $L = $L.$L();\n", headVar, entityVar, getterName(headSegment));
+                    body.add("            if ($L instanceof $T) {\n", headVar, List.class);
+                    body.add("                yield (($T<?>) $L).stream().map($L -> $L).toList();\n",
+                            List.class, headVar, itemVar, elementChain(itemVar));
+                    // A non-List collection getter (e.g. a Set-typed to-many) has no cursor edge to read.
+                    body.add("            } else {\n");
                     body.add("                yield null;\n");
+                    body.add("            }\n");
+                    body.add("        }\n");
                 }
-            } else {
-                // entity.isToManyPath(path) guarantees elementTypeName is non-null here.
-                body.add("                yield (($T<?>) $L).stream().map($L -> $L).toList();\n",
-                        List.class, headVar, itemVar, elementChain(elementTypeName, itemVar, parts));
-            }
-            // A non-collection intermediate value; unreachable for paths that start at a collection
-            body.add("            } else {\n");
-            body.add("                yield null;\n");
-            body.add("            }\n");
-            body.add("        }\n");
-        }
 
-        /** {@code ((Element) item).getB().getC()} for the segments after the collection head. */
-        private static String elementChain(String elementTypeName, String itemVar, String[] parts) {
-            StringBuilder chain = new StringBuilder("((" + ClassName.bestGuess(elementTypeName) + ") " + itemVar + ")");
-            for (int i = 1; i < parts.length; i++) {
-                chain.append(".").append(getterName(parts[i])).append("()");
+                /** {@code ((Element) item).getB().getC()} for the segments after the collection head. */
+                private String elementChain(String itemVar) {
+                    StringBuilder chain =
+                            new StringBuilder("((" + ClassName.bestGuess(elementTypeName) + ") " + itemVar + ")");
+                    for (String segment : elementSegments) {
+                        chain.append('.').append(getterName(segment)).append("()");
+                    }
+                    return chain.toString();
+                }
             }
-            return chain.toString();
-        }
-
-        /** The element type of the collection named {@code head}, or {@code null} if it is not a collection. */
-        private static String resolveCollectionElementType(TypeDefinition entity, String head) {
-            TypeDefinition.Prop prop = entity.findProperty(head);
-            if (prop instanceof TypeDefinition.Prop.EntityCollection ec) {
-                return ec.definition() != null ? ec.definition().typeName() : ec.javaType();
-            } else if (prop instanceof TypeDefinition.Prop.ElementCollection el) {
-                return el.javaType();
-            }
-            return null;
-        }
-
-        /** The getter name for {@code name}: {@code getName}. */
-        private static String getterName(String name) {
-            return "get" + Character.toUpperCase(name.charAt(0)) + name.substring(1);
         }
 
         /** {@code long total = ...} (counted only when requested) and the returned {@code SimpleCursoredPage}. */

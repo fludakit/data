@@ -1037,6 +1037,59 @@ class ValidationDiagnosticsTest {
     }
 
     @Test
+    void rejectsACursorSortOnTheSamePathTwice() throws Exception {
+        // keys.paths() feeds one CursorKeyAccess per sort path into the generated ValueReader switch
+        // (CursorPageEmitter.CursorKeyAccess), so two sorts on the same literal path would emit two identical
+        // case labels \u2014 a javac "duplicate case label" error inside the generated file, naming
+        // neither the method nor the real cause. It is now rejected on the method that declares
+        // the repeated sort; a sibling that sorts on the path only once is still generated.
+        Path sourceDir = Files.createDirectories(workspace.resolve("src/dup-cursor-sort"));
+        Path classesDir = Files.createDirectories(workspace.resolve("classes-dup-cursor-sort"));
+        Path generatedDir = Files.createDirectories(workspace.resolve("generated-dup-cursor-sort"));
+        String notesSource = """
+                package dupcursorsort;
+                import jakarta.data.page.CursoredPage;
+                import jakarta.data.page.PageRequest;
+                import jakarta.data.repository.CrudRepository;
+                import jakarta.data.repository.Find;
+                import jakarta.data.repository.OrderBy;
+                import jakarta.data.repository.Repository;
+                @Repository
+                public interface Notes extends CrudRepository<Note, Long> {
+                    @Find
+                    @OrderBy("title")
+                    @OrderBy("title")
+                    CursoredPage<Note> byTitleTwice(PageRequest pageRequest);
+                    @Find
+                    @OrderBy("title")
+                    CursoredPage<Note> byTitle(PageRequest pageRequest);
+                }
+                """;
+        writeNoteFixture(sourceDir, "dupcursorsort", notesSource);
+
+        TaskResult result = runTask(sourceDir, classesDir, generatedDir, "Note.java", "Notes.java");
+
+        assertFalse(result.success(), "a cursor sort on the same path twice must be rejected");
+        List<String> lines = notesSource.lines().toList();
+        int line = lines.indexOf("    CursoredPage<Note> byTitleTwice(PageRequest pageRequest);") + 1;
+        String expected = "could not generate method 'byTitleTwice': Cannot sort a cursor-paged read by"
+                + " 'title' more than once";
+        List<String> errors = result.diagnostics().stream()
+                .filter(d -> d.getKind() == Diagnostic.Kind.ERROR
+                        && d.getSource() != null && d.getSource().getName().endsWith("Notes.java")
+                        && d.getLineNumber() == line)
+                .map(d -> d.getMessage(Locale.ROOT))
+                .toList();
+        assertTrue(errors.size() == 1 && errors.getFirst().contains(expected),
+                "expected one error \"" + expected + "\" at Notes.java:" + line + ":"
+                        + System.lineSeparator() + result.diagnostics());
+
+        String impl = sqlFlat(generatedDir.resolve("dupcursorsort/Notes_.java"));
+        assertTrue(impl.contains("public CursoredPage<Note> byTitle("),
+                "the valid sibling must still be generated:" + System.lineSeparator() + impl);
+    }
+
+    @Test
     void rejectsAPagedSortOnAPropertyTheEntityDoesNotHave() throws Exception {
         // A declared sort is the same class of user error as a declared predicate — the property does
         // not exist — and it must reach the same channel. It used to be RETHROWN out of the paged

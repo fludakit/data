@@ -261,50 +261,29 @@ public final class RowMapperWriter {
     // ── Embedded VO reading ──────────────────────────────────────────────
 
     /**
-     * Generates code to read an embedded value object's fields from the ResultSet.
-     * The VO's columns are flattened into the same ResultSet with a prefix derived from
-     * the embedded field name. The VO is only set on the parent when at least one leaf
-     * value is non-null (presence rule).
+     * Generates code to read an embedded value object's fields from the ResultSet, and sets it
+     * on the parent entity.
+     *
+     * <p>A thin wrapper around {@link #addEmbeddedReadReturning}, which already does the whole
+     * job — temp-var scalar reads, recursive nested-embedded reads, the presence check from the
+     * collected null-check vars, and the construct-or-null branches — for the top-level VO exactly
+     * as it does for a nested one. The one thing that shape does not need, and this adds, is the
+     * entity setter call.</p>
+     *
+     * <p>The entity setter call stays guarded by {@code if (voVar != null)} rather than running
+     * unconditionally after the if/else, so the behavior matches what this method used to emit
+     * directly: the old body called the setter only inside its own if-branch and never touched
+     * the entity field at all in the absent case, leaving whatever the entity's own no-arg
+     * constructor had set there (normally {@code null}, but not necessarily, for a constructor
+     * that defaults the field itself). That guard reproduces the same "don't touch it" behavior
+     * on top of {@link #addEmbeddedReadReturning}'s always-declared variable.</p>
      */
     private void addEmbeddedRead(MethodSpec.Builder method, String entityVar,
                                  String fieldName, TypeDefinition.ValueObject voMapping) {
         if (voMapping == null) return;
-
-        String voTypeFqn = voMapping.typeName();
-        ClassName voType = ClassName.bestGuess(voTypeFqn);
-        String voVar = fieldName;
-        String newPrefix = io.github.fludakit.data.Names.columnBase(fieldName) + "_";
-
-        java.util.List<String> nullCheckVars = new java.util.ArrayList<>();
-        java.util.List<Runnable> setters = new java.util.ArrayList<>();
-
-        for (TypeDefinition.Prop prop : voMapping.properties()) {
-            if (prop instanceof TypeDefinition.Prop.Scalar s) {
-                String column = newPrefix + s.columnName();
-                String tempVar = voVar + "_" + s.name();
-                addScalarReadToVar(method, tempVar, column, s.javaType());
-                nullCheckVars.add(tempVar);
-                setters.add(() -> method.addStatement("$L.$L($L)", voVar, setterName(s.name()), tempVar));
-            }
-        }
-        for (TypeDefinition.Prop prop : voMapping.properties()) {
-            if (prop instanceof TypeDefinition.Prop.Embedded embedded && embedded.definition() != null) {
-                String nestedVar = voVar + "_" + embedded.name();
-                addEmbeddedReadReturning(method, nestedVar, embedded.name(),
-                        newPrefix, embedded.definition());
-                nullCheckVars.add(nestedVar);
-                setters.add(() -> method.addStatement("$L.$L($L)", voVar, setterName(embedded.name()), nestedVar));
-            }
-        }
-
-        method.beginControlFlow("if ($L)", buildPresenceCheck(nullCheckVars));
-        method.addStatement("$T $L = new $T()", voType, voVar, voType);
-        for (Runnable setter : setters) {
-            setter.run();
-        }
-        method.addStatement("$L.$L($L)", entityVar, setterName(fieldName), voVar);
-        method.nextControlFlow("else");
-        method.addStatement("$T $L = null", voType, voVar);
+        addEmbeddedReadReturning(method, fieldName, fieldName, "", voMapping);
+        method.beginControlFlow("if ($L != null)", fieldName);
+        method.addStatement("$L.$L($L)", entityVar, setterName(fieldName), fieldName);
         method.endControlFlow();
     }
 

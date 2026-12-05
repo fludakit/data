@@ -1,6 +1,7 @@
 package io.github.fludakit.data.metadata;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -461,7 +462,11 @@ public sealed interface TypeDefinition
 
         @Override
         public List<Prop> properties() {
-            return entityProperties(id, version, scalars, embedded, associations, entityCollections, elementCollections);
+            List<Prop> all = new ArrayList<>();
+            all.add(id);
+            if (version != null) all.add(version);
+            all.addAll(orderedProperties(scalars, embedded, associations, entityCollections, elementCollections));
+            return all;
         }
 
         @Override
@@ -507,7 +512,11 @@ public sealed interface TypeDefinition
 
         @Override
         public List<Prop> properties() {
-            return entityProperties(id, version, scalars, embedded, associations, entityCollections, elementCollections);
+            List<Prop> all = new ArrayList<>();
+            all.add(id);
+            if (version != null) all.add(version);
+            all.addAll(orderedProperties(scalars, embedded, associations, entityCollections, elementCollections));
+            return all;
         }
 
         @Override
@@ -582,36 +591,50 @@ public sealed interface TypeDefinition
 
         @Override
         public List<Prop> properties() {
-            List<Prop> all = new ArrayList<>();
-            all.addAll(scalars);
-            all.addAll(embedded);
-            all.addAll(associations);
-            all.addAll(entityCollections);
-            all.addAll(elementCollections);
-            return all;
+            return orderedProperties(scalars, embedded, associations, entityCollections, elementCollections);
         }
     }
 
-    // ── Shared entity properties helper ───────────────────────────────────
+    // ── Shared declaration-order helper ────────────────────────────────────
 
     /**
-     * The declaration-order property list of an entity-shaped type (Entity or Aggregate): the id,
-     * the optional version, then scalars, embedded VOs, associations, and collections.
+     * The declaration-order property list shared by Entity, Aggregate, and ValueObject: the five
+     * category lists merged and stably sorted by each property's recorded {@code declarationOrder}.
+     * Id and Version are not merged here — Entity and Aggregate prepend them, always first, because
+     * no fixture in this codebase ever declares {@code @Identity} or {@code @Version} anywhere but
+     * first in source, so they need no sort position of their own.
+     *
+     * <p>A property built without an explicit declaration order (every hand-written test fixture
+     * that predates this field) defaults to {@code 0}; merging then stably sorting means every such
+     * tie falls back to this method's own concatenation order — scalars, embedded, associations,
+     * entity collections, element collections — so an untagged fixture's {@link #properties()}
+     * output is unchanged.</p>
      */
-    private static List<Prop> entityProperties(Prop.Id id, Prop.Version version,
-                                                List<Prop.Scalar> scalars, List<Prop.Embedded> embedded,
-                                                List<Prop.Association> associations,
-                                                List<Prop.EntityCollection> entityCollections,
-                                                List<Prop.ElementCollection> elementCollections) {
-        List<Prop> all = new ArrayList<>();
-        all.add(id);
-        if (version != null) all.add(version);
-        all.addAll(scalars);
+    private static List<Prop> orderedProperties(List<Prop.Scalar> scalars, List<Prop.Embedded> embedded,
+                                                 List<Prop.Association> associations,
+                                                 List<Prop.EntityCollection> entityCollections,
+                                                 List<Prop.ElementCollection> elementCollections) {
+        List<Prop> all = new ArrayList<>(scalars);
         all.addAll(embedded);
         all.addAll(associations);
         all.addAll(entityCollections);
         all.addAll(elementCollections);
+        all.sort(Comparator.comparingInt(TypeDefinition::declarationOrderOf));
         return all;
+    }
+
+    /** The recorded declaration index of a property that carries one; 0 for Id/Version, which never reach here. */
+    private static int declarationOrderOf(Prop prop) {
+        return switch (prop) {
+            case Prop.Scalar s -> s.declarationOrder();
+            case Prop.Embedded e -> e.declarationOrder();
+            case Prop.Association a -> a.declarationOrder();
+            case Prop.EntityCollection ec -> ec.declarationOrder();
+            case Prop.ElementCollection ec -> ec.declarationOrder();
+            case Prop.Id ignored -> 0;
+            case Prop.Version ignored -> 0;
+            case null -> 0;
+        };
     }
 
     // ── Nested Prop sealed interface ─────────────────────────────────────
@@ -637,7 +660,14 @@ public sealed interface TypeDefinition
         /**
          * A simple scalar property mapped to a column.
          */
-        record Scalar(String name, String javaType, String columnName, boolean nullable) implements Prop {
+        record Scalar(String name, String javaType, String columnName, boolean nullable,
+                      int declarationOrder) implements Prop {
+
+            /** Declaration order defaults to 0 for a fixture built without the scanner. */
+            public Scalar(String name, String javaType, String columnName, boolean nullable) {
+                this(name, javaType, columnName, nullable, 0);
+            }
+
             @Override
             public <R> R accept(Visitor<R> visitor) {
                 return visitor.visitScalar(this);
@@ -649,7 +679,14 @@ public sealed interface TypeDefinition
         /**
          * An embedded value object flattened into the parent table.
          */
-        record Embedded(String name, String javaType, ValueObject definition, String prefix) implements Prop {
+        record Embedded(String name, String javaType, ValueObject definition, String prefix,
+                        int declarationOrder) implements Prop {
+
+            /** Declaration order defaults to 0 for a fixture built without the scanner. */
+            public Embedded(String name, String javaType, ValueObject definition, String prefix) {
+                this(name, javaType, definition, prefix, 0);
+            }
+
             @Override
             public <R> R accept(Visitor<R> visitor) {
                 return visitor.visitEmbedded(this);
@@ -662,7 +699,14 @@ public sealed interface TypeDefinition
          * A to-one association (ManyToOne, OneToOne, or Composition when composition=true).
          */
         record Association(String name, String javaType, Entity definition, String fkColumn,
-                           boolean backReference, boolean composition, Cascade cascade) implements Prop {
+                           boolean backReference, boolean composition, Cascade cascade,
+                           int declarationOrder) implements Prop {
+
+            /** Declaration order defaults to 0 for a fixture built without the scanner. */
+            public Association(String name, String javaType, Entity definition, String fkColumn,
+                               boolean backReference, boolean composition, Cascade cascade) {
+                this(name, javaType, definition, fkColumn, backReference, composition, cascade, 0);
+            }
 
             @Override
             public <R> R accept(Visitor<R> visitor) {
@@ -680,7 +724,15 @@ public sealed interface TypeDefinition
          * A to-many entity collection stored in the child table (OneToMany or ManyToMany).
          * The definition may be an Entity or an Aggregate (when the target is itself an aggregate root).
          */
-        record EntityCollection(String name, String javaType, TypeDefinition definition, String fkColumn, String mappedBy) implements Prop {
+        record EntityCollection(String name, String javaType, TypeDefinition definition, String fkColumn,
+                                String mappedBy, int declarationOrder) implements Prop {
+
+            /** Declaration order defaults to 0 for a fixture built without the scanner. */
+            public EntityCollection(String name, String javaType, TypeDefinition definition, String fkColumn,
+                                    String mappedBy) {
+                this(name, javaType, definition, fkColumn, mappedBy, 0);
+            }
+
             @Override
             public <R> R accept(Visitor<R> visitor) {
                 return visitor.visitEntityCollection(this);
@@ -692,7 +744,15 @@ public sealed interface TypeDefinition
         /**
          * A value object element collection stored in a child table.
          */
-        record ElementCollection(String name, String javaType, ValueObject definition, String childTable, String fkColumn) implements Prop {
+        record ElementCollection(String name, String javaType, ValueObject definition, String childTable,
+                                 String fkColumn, int declarationOrder) implements Prop {
+
+            /** Declaration order defaults to 0 for a fixture built without the scanner. */
+            public ElementCollection(String name, String javaType, ValueObject definition, String childTable,
+                                     String fkColumn) {
+                this(name, javaType, definition, childTable, fkColumn, 0);
+            }
+
             @Override
             public <R> R accept(Visitor<R> visitor) {
                 return visitor.visitElementCollection(this);

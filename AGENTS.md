@@ -55,9 +55,11 @@ ownership rules, and rendered by `WriteEmitter`.
 - **Fail early, per method.** Report user-model mistakes with `diagnostics.error(message, element)`
   on the offending method or type, and skip only that member. Never let an exception abort a whole
   repository.
-- **Exhaustive switches over sealed types.** Dispatch on `TypeDefinition.Prop` and `TypeDefinition`
-  variants with pattern-matching `switch` listing every case, no `default`, plus `case null` where the
-  value can be null (`properties()` can contain a null id). A new kind must fail to compile until
+- **Prefer if/else over switch when it's more concise.** Convert to if/else-if whenever that reads
+  shorter or clearer. Keep a `switch` only when it earns its place — e.g. an expression yielding a
+  distinct value per case, or several cases each doing genuinely different work. When a switch is
+  used over a sealed type, make it exhaustive: list every case, no `default`, plus `case null` where
+  the value can be null (`properties()` can contain a null id), so a new kind fails to compile until
   every site handles it.
 - **Keep helpers private.** A helper used by one class is a `private static final` nested class of
   that class. Only code other classes call is top level, and then package-private where possible.
@@ -76,7 +78,8 @@ ownership rules, and rendered by `WriteEmitter`.
 
 ## Style
 
-- Follow `.editorconfig`: 4-space indent, 120-column lines, **CRLF line endings**, no final newline.
+- Follow `.editorconfig`: 4-space indent, 120-column lines, **CRLF line endings**. Final-newline
+  state varies by file in practice — preserve whatever a file already has; don't add or strip one.
   Some tools rewrite files to LF; restore CRLF before committing.
 - No wildcard imports. Import order: project classes, then `java.**` / `javax.**` / `jakarta.**`,
   then static imports.

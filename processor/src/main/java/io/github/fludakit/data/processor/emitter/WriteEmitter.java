@@ -795,82 +795,152 @@ final class WriteEmitter {
 
         private void appendChildPropBinding(CodeBlock.Builder body, TypeDefinition.Prop prop, String ownerExpr,
                                             String parentIdExpr, String inverseName, String fkColumn) {
-            if (prop instanceof TypeDefinition.Prop.Scalar s) {
-                appendColumnBinding(body, s, "", ownerExpr, null);
-            } else if (prop instanceof TypeDefinition.Prop.Association assoc
-                    && (assoc.name().equals(inverseName)
-                    || (fkColumn != null && fkColumn.equals(assoc.fkColumn())))) {
+            // The inverse fk only ever shows up as a top-level child property, bound to the parent id
+            // already in hand rather than read back off the child's own (possibly unset) association
+            // field; nothing below needs that extrinsic wiring, so it is resolved here, before
+            // classification runs, instead of as a branch inside the classified binding itself.
+            if (prop instanceof TypeDefinition.Prop.Association assoc
+                    && (assoc.name().equals(inverseName) || (fkColumn != null && fkColumn.equals(assoc.fkColumn())))) {
                 body.add(".param($S, $L)", assoc.name(), parentIdExpr);
-            } else if (prop instanceof TypeDefinition.Prop.Association assoc) {
-                appendRelationBinding(body, assoc, "", ownerExpr, null);
-            } else if (prop instanceof TypeDefinition.Prop.Embedded embedded) {
-                appendRelationBinding(body, embedded, "", ownerExpr, null);
+                return;
+            }
+            PropBinding binding = PropBinding.classify(prop, this);
+            if (binding != null) {
+                binding.bind(body, "", ownerExpr, null);
             }
         }
 
         private void appendPropBindings(CodeBlock.Builder body, TypeDefinition entity, String varName) {
             for (TypeDefinition.Prop prop : entity.properties()) {
-                if (prop instanceof TypeDefinition.Prop.Scalar s) {
-                    appendColumnBinding(body, s, "", varName, null);
-                } else if (prop instanceof TypeDefinition.Prop.Association assoc) {
-                    appendRelationBinding(body, assoc, "", varName, null);
-                } else if (prop instanceof TypeDefinition.Prop.Embedded embedded) {
-                    appendRelationBinding(body, embedded, "", varName, null);
+                PropBinding binding = PropBinding.classify(prop, this);
+                if (binding != null) {
+                    binding.bind(body, "", varName, null);
                 }
             }
         }
 
         /**
-         * @param ownerExpr Java expression for the current owner ({@code entity} or {@code entity.getAddress()})
-         * @param nullGuard accumulated null-check for enclosing embeds, or {@code null} at root
+         * The write-time binding for one property: classified once, from the property alone, by
+         * {@link #classify}, then rendered into its own {@code .param(...)} call(s) by {@link #bind}. The
+         * three kinds below were previously re-derived — slightly differently each time — by three
+         * separate {@code instanceof} chains ({@code appendPropBindings}, {@code appendChildPropBinding}
+         * and {@code appendRelationBinding} itself); they are now classified in exactly one place:
+         *
+         * <ul>
+         *     <li>{@link Column} — a scalar leaf, bound directly (with enum {@code .name()} handling).</li>
+         *     <li>{@link ForeignKey} — a to-one association with its own fk column, bound as the
+         *     target's id.</li>
+         *     <li>{@link ValueObject} — an embedded value object, which owns ONE recursive classify+bind
+         *     of its own properties rather than a second, hand-rolled {@code instanceof} chain.</li>
+         * </ul>
+         *
+         * <p>A property that contributes no {@code .param()} call at all — the id (bound separately by
+         * the caller), a to-many collection (cascaded elsewhere), a plain association with no fk column, or
+         * an embed with no definition — classifies to {@code null}; every caller already treats a
+         * {@code null} binding as a no-op, matching what the three original dispatches silently skipped.</p>
+         *
+         * <p>{@code columnPrefix}/{@code ownerExpr}/{@code nullGuard} are supplied at {@link #bind} time,
+         * not baked in at classification time: the same classified scalar or association is rendered with
+         * a different prefix/owner/guard depending on how deep the enclosing recursion has gone, exactly as
+         * {@code appendColumnBinding}/{@code appendRelationBinding} used to thread that state as
+         * parameters.</p>
          */
-        private void appendColumnBinding(CodeBlock.Builder body, TypeDefinition.Prop.Scalar col,
-                                         String columnPrefix, String ownerExpr, String nullGuard) {
-            String paramName = qualify(columnPrefix, col.name());
-            String leafGetter = ownerExpr + "." + getter(col.name()) + "()";
-            if (nullGuard == null) {
-                if (isEnum(col.javaType())) {
-                    body.add(".param($S, $L == null ? null : $L.name())",
-                            paramName, leafGetter, leafGetter);
-                } else {
-                    body.add(".param($S, $L)", paramName, leafGetter);
+        private sealed interface PropBinding
+                permits PropBinding.Column, PropBinding.ForeignKey, PropBinding.ValueObject {
+
+            /** Appends this property's {@code .param(...)} call(s) under the given prefix/owner/guard. */
+            void bind(CodeBlock.Builder body, String columnPrefix, String ownerExpr, String nullGuard);
+
+            /**
+             * Classifies {@code prop}, or returns {@code null} when it contributes no write binding at all.
+             * {@code ctx} supplies {@link Bindings#getter} and {@link Bindings#isEnum}, baked into the
+             * returned binding (and, for {@link ValueObject}, into its whole classified child tree) so
+             * {@link #bind} never needs {@code ctx} again.
+             */
+            static PropBinding classify(TypeDefinition.Prop prop, Bindings ctx) {
+                return switch (prop) {
+                    case null -> null;
+                    case TypeDefinition.Prop.Scalar s ->
+                            new Column(s.name(), ctx.getter(s.name()), ctx.isEnum(s.javaType()));
+                    case TypeDefinition.Prop.Association a when a.fkColumn() != null ->
+                            new ForeignKey(a.name(), ctx.getter(a.name()));
+                    case TypeDefinition.Prop.Association a -> null;
+                    case TypeDefinition.Prop.Embedded e when e.definition() != null ->
+                            new ValueObject(e.name(), ctx.getter(e.name()), classifyChildren(e.definition(), ctx));
+                    case TypeDefinition.Prop.Embedded e -> null;
+                    case TypeDefinition.Prop.Id id -> null;
+                    case TypeDefinition.Prop.EntityCollection ec -> null;
+                    case TypeDefinition.Prop.ElementCollection ec -> null;
+                    case TypeDefinition.Prop.Version v -> null;
+                };
+            }
+
+            /** Classifies every child property of an embedded value object, dropping the ones that bind nothing. */
+            private static List<PropBinding> classifyChildren(TypeDefinition definition, Bindings ctx) {
+                List<PropBinding> children = new ArrayList<>();
+                for (TypeDefinition.Prop child : definition.properties()) {
+                    PropBinding binding = classify(child, ctx);
+                    if (binding != null) {
+                        children.add(binding);
+                    }
                 }
-            } else {
-                String guarded = nullGuard + " ? null : " + leafGetter;
-                if (isEnum(col.javaType())) {
-                    body.add(".param($S, ($L) == null ? null : ($L).name())",
-                            paramName, guarded, guarded);
-                } else {
-                    body.add(".param($S, $L)", paramName, guarded);
+                return children;
+            }
+
+            /** A scalar column: {@code .param(name, owner.getX())}, with enum {@code .name()} handling. */
+            record Column(String name, String getterName, boolean isEnum) implements PropBinding {
+                @Override
+                public void bind(CodeBlock.Builder body, String columnPrefix, String ownerExpr, String nullGuard) {
+                    String paramName = qualify(columnPrefix, name);
+                    String leafGetter = ownerExpr + "." + getterName + "()";
+                    if (nullGuard == null) {
+                        if (isEnum) {
+                            body.add(".param($S, $L == null ? null : $L.name())", paramName, leafGetter, leafGetter);
+                        } else {
+                            body.add(".param($S, $L)", paramName, leafGetter);
+                        }
+                    } else {
+                        String guarded = nullGuard + " ? null : " + leafGetter;
+                        if (isEnum) {
+                            body.add(".param($S, ($L) == null ? null : ($L).name())", paramName, guarded, guarded);
+                        } else {
+                            body.add(".param($S, $L)", paramName, guarded);
+                        }
+                    }
                 }
             }
-        }
 
-        private void appendRelationBinding(CodeBlock.Builder body, TypeDefinition.Prop rel,
-                                           String columnPrefix, String ownerExpr, String nullGuard) {
-            if (rel instanceof TypeDefinition.Prop.Association assoc && assoc.fkColumn() != null) {
-                String paramName = qualify(columnPrefix, assoc.name());
-                String assocGetter = ownerExpr + "." + getter(assoc.name()) + "()";
-                if (nullGuard == null) {
-                    body.add(".param($S, $L == null ? null : $L.getId())",
-                            paramName, assocGetter, assocGetter);
-                } else {
-                    body.add(".param($S, $L || $L == null ? null : $L.getId())",
-                            paramName, nullGuard, assocGetter, assocGetter);
+            /** A to-one association's own fk column, bound as the target's id. */
+            record ForeignKey(String name, String getterName) implements PropBinding {
+                @Override
+                public void bind(CodeBlock.Builder body, String columnPrefix, String ownerExpr, String nullGuard) {
+                    String paramName = qualify(columnPrefix, name);
+                    String assocGetter = ownerExpr + "." + getterName + "()";
+                    if (nullGuard == null) {
+                        body.add(".param($S, $L == null ? null : $L.getId())", paramName, assocGetter, assocGetter);
+                    } else {
+                        body.add(".param($S, $L || $L == null ? null : $L.getId())",
+                                paramName, nullGuard, assocGetter, assocGetter);
+                    }
                 }
-            } else if (rel instanceof TypeDefinition.Prop.Embedded embedded && embedded.definition() != null) {
-                String childPrefix = qualify(columnPrefix, embedded.name());
-                String childOwner = ownerExpr + "." + getter(embedded.name()) + "()";
-                String childGuard = nullGuard == null
-                        ? childOwner + " == null"
-                        : nullGuard + " || " + childOwner + " == null";
-                for (TypeDefinition.Prop childProp : embedded.definition().properties()) {
-                    if (childProp instanceof TypeDefinition.Prop.Scalar s) {
-                        appendColumnBinding(body, s, childPrefix, childOwner, childGuard);
-                    } else if (childProp instanceof TypeDefinition.Prop.Association childAssoc) {
-                        appendRelationBinding(body, childAssoc, childPrefix, childOwner, childGuard);
-                    } else if (childProp instanceof TypeDefinition.Prop.Embedded childEmbedded) {
-                        appendRelationBinding(body, childEmbedded, childPrefix, childOwner, childGuard);
+            }
+
+            /**
+             * An embedded value object: binds nothing itself, but recurses into its pre-classified
+             * {@code children} with an accumulated column prefix and null guard — the ONE recursive
+             * descent this hierarchy needed, replacing the second, slightly different {@code instanceof}
+             * chain that used to live inside {@code appendRelationBinding}'s embedded branch.
+             */
+            record ValueObject(String name, String getterName, List<PropBinding> children) implements PropBinding {
+                @Override
+                public void bind(CodeBlock.Builder body, String columnPrefix, String ownerExpr, String nullGuard) {
+                    String childPrefix = qualify(columnPrefix, name);
+                    String childOwner = ownerExpr + "." + getterName + "()";
+                    String childGuard = nullGuard == null
+                            ? childOwner + " == null"
+                            : nullGuard + " || " + childOwner + " == null";
+                    for (PropBinding child : children) {
+                        child.bind(body, childPrefix, childOwner, childGuard);
                     }
                 }
             }

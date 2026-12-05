@@ -228,8 +228,8 @@ class LocalNameClashTest {
         assertBody(impl, page, "boolean hasNext = content.size() > v0.size(); if (hasNext) {"
                 + " content = content.subList(0, v0.size()); }");
         assertBody(impl, page, "var _v0 = entity.getLines(); if (_v0 instanceof List) {"
-                + " var _values = ((List<?>) _v0).stream()");
-        assertBody(impl, page, "yield _values.isEmpty() ? null : _values.stream().min(");
+                + " yield ((List<?>) _v0).stream().map(linesi -> ((exa.Line) linesi).getProduct())"
+                + ".toList(); } else { yield null; }");
         String pageOf = "public CursoredPage<Order> pageOf(";
         assertBody(impl, pageOf, "ValueReader<Order> access = (_path, entity) -> { return switch (_path) {");
         assertBody(impl, pageOf, ".map(_linesi -> ((exa.Line) _linesi).getProduct())");

@@ -879,9 +879,15 @@ final class WriteEmitter {
                 return switch (prop) {
                     case null -> null;
                     case TypeDefinition.Prop.Scalar s ->
+<<<<<<< HEAD
                             new Column(s.name(), s.columnName(), ctx.getter(s.name()), ctx.isEnum(s.javaType()));
                     case TypeDefinition.Prop.Association a when a.fkColumn() != null ->
                             new ForeignKey(a.name(), a.fkColumn(), ctx.getter(a.name()));
+=======
+                            new Column(s.name(), ctx.getter(s.name()), ctx.isEnum(s.javaType()));
+                    case TypeDefinition.Prop.Association a when a.fkColumn() != null ->
+                            new ForeignKey(a.name(), ctx.getter(a.name()));
+>>>>>>> 01a92e8da0127d22f18bc95bba4af5f014f6b623
                     case TypeDefinition.Prop.Association a -> null;
                     case TypeDefinition.Prop.Embedded e when e.definition() != null ->
                             new ValueObject(e.name(), ctx.getter(e.name()), classifyChildren(e.definition(), ctx));
@@ -905,6 +911,7 @@ final class WriteEmitter {
                 return children;
             }
 
+<<<<<<< HEAD
             /**
              * A scalar column: {@code .param(name, owner.getX())}, with enum {@code .name()} handling.
              * {@code columnName} is the property's own column — distinct from {@code name}, the write-time
@@ -915,6 +922,10 @@ final class WriteEmitter {
              * this same classification without re-deriving it.
              */
             record Column(String name, String columnName, String getterName, boolean isEnum) implements PropBinding {
+=======
+            /** A scalar column: {@code .param(name, owner.getX())}, with enum {@code .name()} handling. */
+            record Column(String name, String getterName, boolean isEnum) implements PropBinding {
+>>>>>>> 01a92e8da0127d22f18bc95bba4af5f014f6b623
                 @Override
                 public void bind(CodeBlock.Builder body, String columnPrefix, String ownerExpr, String nullGuard) {
                     String paramName = qualify(columnPrefix, name);
@@ -936,12 +947,17 @@ final class WriteEmitter {
                 }
             }
 
+<<<<<<< HEAD
             /**
              * A to-one association's own fk column, bound as the target's id. {@code columnName} is the
              * fk column itself, carried alongside {@code name} (the write-time param key) for the same
              * reason as {@link Column#columnName}.
              */
             record ForeignKey(String name, String columnName, String getterName) implements PropBinding {
+=======
+            /** A to-one association's own fk column, bound as the target's id. */
+            record ForeignKey(String name, String getterName) implements PropBinding {
+>>>>>>> 01a92e8da0127d22f18bc95bba4af5f014f6b623
                 @Override
                 public void bind(CodeBlock.Builder body, String columnPrefix, String ownerExpr, String nullGuard) {
                     String paramName = qualify(columnPrefix, name);

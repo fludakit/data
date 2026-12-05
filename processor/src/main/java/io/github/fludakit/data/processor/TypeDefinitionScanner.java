@@ -427,6 +427,40 @@ final class TypeDefinitionScanner {
     }
 
     /**
+     * Reports why an element-collection element type is disallowed, or does nothing and returns
+     * {@code false} when it is allowed (a {@code @ValueObject}).
+     *
+     * <p>Pure message selection: it reads only {@code elementTE}'s kind and annotations and reports
+     * at most one diagnostic. Unlike the rest of the element-collection branch in {@code
+     * classifyVOField} that calls this, it never touches the graph and never triggers a scan —
+     * extracted on its own because it is genuinely separable from that mutation, not because the
+     * surrounding branch is.</p>
+     */
+    private boolean reportDisallowedElementType(VariableElement field, TypeElement elementTE, String elementFqn,
+                                                String fieldName) {
+        if (elementTE.getKind() == ElementKind.ENUM
+                || elementFqn.startsWith("java.") || elementFqn.startsWith("javax.")) {
+            diagnostics.error("fluda-data: unsupported element-collection element type "
+                    + elementFqn + " for field '" + fieldName + "'", field);
+            return true;
+        }
+        if (!isVO(elementTE)) {
+            if (elementTE.getKind() == ElementKind.RECORD) {
+                diagnostics.error("fluda-data: record element type " + elementFqn
+                        + " is not yet supported as an implicit value object (issue #4)", field);
+            } else if (declaresIdentifier(elementTE)) {
+                diagnostics.error("fluda-data: element type " + elementFqn + " of field '"
+                        + fieldName + "' declares an identifier; annotate it with @Entity", field);
+            } else {
+                diagnostics.error("fluda-data: element type " + elementFqn + " of field '"
+                        + fieldName + "' is not annotated; annotate it with @ValueObject", field);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /**
      * Adds a to-one association for a resolved target, viewed as an entity (an aggregate target is
      * flattened to its FK-only entity view). No-op when the target is unresolved.
      */

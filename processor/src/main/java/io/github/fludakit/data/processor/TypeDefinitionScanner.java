@@ -116,6 +116,7 @@ final class TypeDefinitionScanner {
         Props props = Props.create();
         TypeDefinition.Prop.Id idProp = null;
         String annotatedIdName = null;
+        int declarationOrder = 0;
 
         for (Element member : elements.getAllMembers(type)) {
             if (member.getKind() != ElementKind.FIELD) continue;
@@ -124,6 +125,7 @@ final class TypeDefinitionScanner {
             VariableElement field = (VariableElement) member;
             String fieldName = field.getSimpleName().toString();
             TypeMirror fieldType = field.asType();
+            int fieldOrder = declarationOrder++;
 
             if (hasIdentityAnnotation(field)) {
                 if (annotatedIdName != null) {
@@ -136,9 +138,9 @@ final class TypeDefinitionScanner {
             } else if (idProp == null && isNamedId(field)) {
                 idProp = buildIdProp(fieldName, fieldType);
             } else if (isVO) {
-                classifyVOField(field, props);
+                classifyVOField(field, props, fieldOrder);
             } else {
-                classifyEntityField(field, ownerSingular, isAggregate, fqn, props);
+                classifyEntityField(field, ownerSingular, isAggregate, fqn, props, fieldOrder);
             }
         }
 
@@ -219,7 +221,10 @@ final class TypeDefinitionScanner {
 
     /**
      * The property lists of one type under construction. Fields are classified in declaration order
-     * and appended here, so the list order is the property order of the resulting definition.
+     * and appended here, so each list's own order is that category's declaration order; every
+     * Scalar/Embedded/Association/EntityCollection/ElementCollection prop built below also carries its
+     * absolute field index as {@code declarationOrder}, which {@link TypeDefinition#properties()}
+     * uses to interleave the five lists back into the type's true source order.
      */
     private record Props(List<TypeDefinition.Prop.Scalar> scalars,
                          List<TypeDefinition.Prop.Embedded> embedded,
@@ -241,7 +246,7 @@ final class TypeDefinitionScanner {
     // ── Field classification — entities / aggregate roots ────────────────
 
     private void classifyEntityField(VariableElement field, String ownerSingular, boolean isAggregate,
-                                     String ownerFqn, Props props) {
+                                     String ownerFqn, Props props, int declarationOrder) {
         String fieldName = field.getSimpleName().toString();
         TypeMirror fieldType = field.asType();
         TypeElement fieldTypeElement = asTypeElement(fieldType);
@@ -254,11 +259,13 @@ final class TypeDefinitionScanner {
             if (elementTE == null) return;
 
             if (isVO(elementTE)) {
-                buildElementCollection(fieldName, elementTE, ownerSingular, props.elementCollections());
+                buildElementCollection(fieldName, elementTE, ownerSingular, props.elementCollections(),
+                        declarationOrder);
                 return;
             }
             if (isEntityOrAggregate(elementTE)) {
-                buildEntityCollection(fieldName, elementTE, ownerSingular, ownerFqn, props.entityCollections());
+                buildEntityCollection(fieldName, elementTE, ownerSingular, ownerFqn, props.entityCollections(),
+                        declarationOrder);
                 return;
             }
             return;
@@ -270,18 +277,18 @@ final class TypeDefinitionScanner {
                 TypeDefinition voDef = buildEmbeddedVO(fieldTypeElement);
                 props.embedded().add(new TypeDefinition.Prop.Embedded(fieldName,
                         fieldTypeElement.getQualifiedName().toString(),
-                        (TypeDefinition.ValueObject) voDef, null));
+                        (TypeDefinition.ValueObject) voDef, null, declarationOrder));
                 return;
             }
             if (field.getAnnotation(Association.class) != null) {
                 String targetFqn = fieldTypeElement.getQualifiedName().toString();
-                addAssociation(props.associations(), fieldName, targetFqn, get(targetFqn), false);
+                addAssociation(props.associations(), fieldName, targetFqn, get(targetFqn), false, declarationOrder);
                 return;
             }
             if (isAggregate && isEntityOrAggregate(fieldTypeElement)) {
                 String targetFqn = fieldTypeElement.getQualifiedName().toString();
                 // Aggregate-to-aggregate/entity reference: treat as COMPOSITION by default
-                addAssociation(props.associations(), fieldName, targetFqn, get(targetFqn), true);
+                addAssociation(props.associations(), fieldName, targetFqn, get(targetFqn), true, declarationOrder);
                 return;
             }
             // Bare entity/aggregate reference on non-aggregate owner - treat as association
@@ -290,7 +297,8 @@ final class TypeDefinitionScanner {
                 TypeDefinition target = get(targetFqn);
                 if (target instanceof TypeDefinition.Entity entityTarget) {
                     props.associations().add(new TypeDefinition.Prop.Association(fieldName,
-                            targetFqn, entityTarget, Names.fkColumn(fieldName), false, false, null));
+                            targetFqn, entityTarget, Names.fkColumn(fieldName), false, false, null,
+                            declarationOrder));
                 } else if (target instanceof TypeDefinition.Aggregate aggregateTarget) {
                     // Detect back-reference: aggregate has EntityCollection pointing to owner
                     boolean isBackRef = isBackReference(aggregateTarget, ownerFqn);
@@ -299,11 +307,12 @@ final class TypeDefinitionScanner {
                     // Create a synthetic Entity view of the Aggregate for the association
                     TypeDefinition.Entity entityView = aggregateTarget.asEntity();
                     props.associations().add(new TypeDefinition.Prop.Association(fieldName,
-                            targetFqn, entityView, Names.fkColumn(fieldName), isBackRef, false, null));
+                            targetFqn, entityView, Names.fkColumn(fieldName), isBackRef, false, null,
+                            declarationOrder));
                 } else if (target == null) {
                     // Target not available yet - add placeholder with null target for resolution pass
                     props.associations().add(new TypeDefinition.Prop.Association(fieldName,
-                            targetFqn, null, Names.fkColumn(fieldName), false, false, null));
+                            targetFqn, null, Names.fkColumn(fieldName), false, false, null, declarationOrder));
                     // Track for resolution pass
                     graph.deferTarget(ownerFqn, fieldName, targetFqn);
                 }
@@ -313,12 +322,12 @@ final class TypeDefinitionScanner {
 
         // Default: scalar
         props.scalars().add(new TypeDefinition.Prop.Scalar(fieldName, typeFqn(fieldType),
-                Names.toSnakeCase(fieldName), true));
+                Names.toSnakeCase(fieldName), true, declarationOrder));
     }
 
     // ── Field classification — value objects ─────────────────────────────
 
-    private void classifyVOField(VariableElement field, Props props) {
+    private void classifyVOField(VariableElement field, Props props, int declarationOrder) {
         String fieldName = field.getSimpleName().toString();
         TypeMirror fieldType = field.asType();
         TypeElement fieldTypeElement = asTypeElement(fieldType);
@@ -326,7 +335,7 @@ final class TypeDefinitionScanner {
             TypeDefinition voDef = buildEmbeddedVO(fieldTypeElement);
             props.embedded().add(new TypeDefinition.Prop.Embedded(fieldName,
                     fieldTypeElement.getQualifiedName().toString(),
-                    (TypeDefinition.ValueObject) voDef, null));
+                    (TypeDefinition.ValueObject) voDef, null, declarationOrder));
             return;
         }
         
@@ -342,7 +351,7 @@ final class TypeDefinitionScanner {
                         TypeDefinition target = get(targetFqn);
                         if (target instanceof TypeDefinition.Entity entityTarget) {
                             props.entityCollections().add(new TypeDefinition.Prop.EntityCollection(fieldName,
-                                    targetFqn, entityTarget, Names.fkColumn(fieldName), null));
+                                    targetFqn, entityTarget, Names.fkColumn(fieldName), null, declarationOrder));
                         }
                         return;
                     }
@@ -361,7 +370,7 @@ final class TypeDefinitionScanner {
                     if (targetType instanceof TypeDefinition.ValueObject vo) {
                         props.elementCollections().add(new TypeDefinition.Prop.ElementCollection(fieldName,
                                 elementFqn, vo, Names.childTable(elementTE.getSimpleName().toString()),
-                                Names.fkColumn(fieldName)));
+                                Names.fkColumn(fieldName), declarationOrder));
                     } else {
                         diagnostics.error("fluda-data: element type " + elementFqn + " of field '"
                                 + fieldName + "' could not be resolved as a value object", field);
@@ -374,13 +383,13 @@ final class TypeDefinitionScanner {
         // Handle single-valued entity/aggregate references in VOs
         if (fieldTypeElement != null && isEntityOrAggregate(fieldTypeElement)) {
             String targetFqn = fieldTypeElement.getQualifiedName().toString();
-            addAssociation(props.associations(), fieldName, targetFqn, get(targetFqn), false);
+            addAssociation(props.associations(), fieldName, targetFqn, get(targetFqn), false, declarationOrder);
             return;
         }
         
         // Default: scalar
         props.scalars().add(new TypeDefinition.Prop.Scalar(fieldName, typeFqn(fieldType),
-                Names.toSnakeCase(fieldName), true));
+                Names.toSnakeCase(fieldName), true, declarationOrder));
     }
 
     /**
@@ -422,11 +431,12 @@ final class TypeDefinitionScanner {
      * flattened to its FK-only entity view). No-op when the target is unresolved.
      */
     private void addAssociation(List<TypeDefinition.Prop.Association> associations, String fieldName,
-                                String targetFqn, TypeDefinition target, boolean composition) {
+                                String targetFqn, TypeDefinition target, boolean composition,
+                                int declarationOrder) {
         TypeDefinition.Entity entityTarget = target != null ? target.asEntity() : null;
         if (entityTarget != null) {
             associations.add(new TypeDefinition.Prop.Association(fieldName, targetFqn, entityTarget,
-                    Names.fkColumn(fieldName), false, composition, null));
+                    Names.fkColumn(fieldName), false, composition, null, declarationOrder));
         }
     }
 
@@ -448,7 +458,8 @@ final class TypeDefinitionScanner {
     }
 
     private void buildElementCollection(String fieldName, TypeElement elementTE, String ownerSingular,
-                                        List<TypeDefinition.Prop.ElementCollection> elementCollections) {
+                                        List<TypeDefinition.Prop.ElementCollection> elementCollections,
+                                        int declarationOrder) {
         String voFqn = elementTE.getQualifiedName().toString();
         String elementTypeName = elementTE.getSimpleName().toString();
         String childTable = Names.childTable(elementTypeName);
@@ -468,10 +479,11 @@ final class TypeDefinitionScanner {
         }
 
         elementCollections.add(new TypeDefinition.Prop.ElementCollection(fieldName,
-                voFqn, (TypeDefinition.ValueObject) targetType, childTable, parentFkCol));
+                voFqn, (TypeDefinition.ValueObject) targetType, childTable, parentFkCol, declarationOrder));
     }
 
     private void scanVOProps(TypeElement voType, Props props) {
+        int declarationOrder = 0;
         for (Element member : elements.getAllMembers(voType)) {
             if (member.getKind() != ElementKind.FIELD) continue;
             if (member.getModifiers().contains(Modifier.STATIC)) continue;
@@ -479,7 +491,7 @@ final class TypeDefinitionScanner {
             VariableElement field = (VariableElement) member;
             if (field.getAnnotation(Identity.class) != null) continue;
 
-            classifyVOField(field, props);
+            classifyVOField(field, props, declarationOrder++);
         }
     }
 
@@ -487,7 +499,8 @@ final class TypeDefinitionScanner {
 
     private void buildEntityCollection(String fieldName, TypeElement elementTE,
                                        String ownerSingular, String ownerFqn,
-                                       List<TypeDefinition.Prop.EntityCollection> entityCollections) {
+                                       List<TypeDefinition.Prop.EntityCollection> entityCollections,
+                                       int declarationOrder) {
         String targetFqn = elementTE.getQualifiedName().toString();
         TypeDefinition target = get(targetFqn);
         String inverseFkColumn = Names.fkColumn(ownerSingular);
@@ -497,10 +510,10 @@ final class TypeDefinitionScanner {
             graph.deferTarget(ownerFqn, fieldName, targetFqn);
             // Still add a placeholder with null target for now
             entityCollections.add(new TypeDefinition.Prop.EntityCollection(fieldName,
-                    targetFqn, null, inverseFkColumn, null));
+                    targetFqn, null, inverseFkColumn, null, declarationOrder));
         } else if (target instanceof TypeDefinition.Entity entityTarget) {
             entityCollections.add(new TypeDefinition.Prop.EntityCollection(fieldName,
-                    targetFqn, entityTarget, inverseFkColumn, null));
+                    targetFqn, entityTarget, inverseFkColumn, null, declarationOrder));
         }
     }
 
@@ -609,7 +622,8 @@ final class TypeDefinitionScanner {
 
             if (originalTarget instanceof TypeDefinition.Entity entityTarget) {
                 return new TypeDefinition.Prop.Association(assoc.name(), assoc.javaType(),
-                        entityTarget, assoc.fkColumn(), isBackRef, assoc.composition(), assoc.cascade());
+                        entityTarget, assoc.fkColumn(), isBackRef, assoc.composition(), assoc.cascade(),
+                        assoc.declarationOrder());
             } else if (originalTarget instanceof TypeDefinition.Aggregate aggregateTarget) {
                 // Create synthetic Entity view if needed
                 TypeDefinition.Entity entityView;
@@ -619,7 +633,8 @@ final class TypeDefinitionScanner {
                     entityView = aggregateTarget.asEntity();
                 }
                 return new TypeDefinition.Prop.Association(assoc.name(), assoc.javaType(),
-                        entityView, assoc.fkColumn(), isBackRef, assoc.composition(), assoc.cascade());
+                        entityView, assoc.fkColumn(), isBackRef, assoc.composition(), assoc.cascade(),
+                        assoc.declarationOrder());
             }
 
             return assoc;
@@ -640,7 +655,7 @@ final class TypeDefinitionScanner {
 
             if (target instanceof TypeDefinition.Entity entityTarget) {
                 return new TypeDefinition.Prop.EntityCollection(ec.name(), ec.javaType(),
-                        entityTarget, ec.fkColumn(), ec.mappedBy());
+                        entityTarget, ec.fkColumn(), ec.mappedBy(), ec.declarationOrder());
             }
 
             return ec;

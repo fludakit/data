@@ -596,7 +596,12 @@ final class WriteEmitter {
 
             String elementVar = locals.name("element");
             List<Leaf> leaves = new ArrayList<>();
-            collectLeaves(elementType, leaves, elementVar, "");
+            for (TypeDefinition.Prop prop : elementType.properties()) {
+                Bindings.PropBinding binding = Bindings.PropBinding.classify(prop, bindings);
+                if (binding != null) {
+                    flattenLeaves(binding, leaves, elementVar, "");
+                }
+            }
 
             List<String> columns = new ArrayList<>();
             columns.add(ec.fkColumn());
@@ -636,36 +641,49 @@ final class WriteEmitter {
         private record Leaf(String columnName, String binding) {
         }
 
-        private void collectLeaves(TypeDefinition type, List<Leaf> leaves, String chain, String columnPrefix) {
-            for (TypeDefinition.Prop prop : type.properties()) {
-                if (prop instanceof TypeDefinition.Prop.Association assoc && assoc.fkColumn() != null) {
-                    String columnName = Bindings.qualify(columnPrefix, assoc.fkColumn());
-                    String getterCall = chain + "." + bindings.getter(assoc.name()) + "()";
-                    String binding = columnPrefix.isEmpty()
-                            ? getterCall + " == null ? null : " + getterCall + ".getId()"
-                            : chain + " == null ? null : " + getterCall + " == null ? null : " + getterCall + ".getId()";
-                    leaves.add(new Leaf(columnName, binding));
+        /**
+         * Flattens one classified {@link Bindings.PropBinding} into this element collection's
+         * {@code Leaf} list, walking the SAME classification {@link Bindings.PropBinding#classify}
+         * already computes for the root-entity and child-entity write paths — one pass over
+         * {@link TypeDefinition#properties()}, in true declaration order — instead of the three
+         * separate {@code instanceof} passes (association, then scalar, then embedded) this method
+         * used to re-derive that same classification with, on its own, before today's
+         * {@code TypeDefinition#properties()} fix made the two agree on order.
+         *
+         * <p>The binding-expression STRING is still built HERE, not via {@link Bindings.PropBinding#bind}:
+         * {@code bind}'s own null-guard convention (an accumulated {@code nullGuard} ternary, re-applied
+         * at every nesting level) renders differently from the chain-based ternary a {@code Leaf} needs
+         * (a fresh {@code chain == null ? null : …} built from the immediate parent getter, not an
+         * OR-accumulated guard) once nesting goes two levels deep. Reusing {@code bind} would silently
+         * change the generated child-table INSERT text this method must keep byte-identical to what the
+         * three-pass {@code collectLeaves} it replaces used to produce.</p>
+         */
+        private void flattenLeaves(Bindings.PropBinding binding, List<Leaf> leaves, String chain,
+                                   String columnPrefix) {
+            if (binding instanceof Bindings.PropBinding.Column col) {
+                String columnName = Bindings.qualify(columnPrefix, col.columnName());
+                String getterCall = chain + "." + col.getterName() + "()";
+                String leafBinding;
+                if (col.isEnum()) {
+                    leafBinding = getterCall + " == null ? null : " + getterCall + ".name()";
+                } else if (columnPrefix.isEmpty()) {
+                    leafBinding = getterCall;
+                } else {
+                    leafBinding = chain + " == null ? null : " + getterCall;
                 }
-            }
-            for (TypeDefinition.Prop prop : type.properties()) {
-                if (prop instanceof TypeDefinition.Prop.Scalar s) {
-                    String columnName = Bindings.qualify(columnPrefix, s.columnName());
-                    String getterCall = chain + "." + bindings.getter(s.name()) + "()";
-                    String binding;
-                    if (bindings.isEnum(s.javaType())) {
-                        binding = getterCall + " == null ? null : " + getterCall + ".name()";
-                    } else if (columnPrefix.isEmpty()) {
-                        binding = getterCall;
-                    } else {
-                        binding = chain + " == null ? null : " + getterCall;
-                    }
-                    leaves.add(new Leaf(columnName, binding));
-                }
-            }
-            for (TypeDefinition.Prop prop : type.properties()) {
-                if (prop instanceof TypeDefinition.Prop.Embedded emb && emb.definition() != null) {
-                    String newChain = chain + "." + bindings.getter(emb.name()) + "()";
-                    collectLeaves(emb.definition(), leaves, newChain, Bindings.qualify(columnPrefix, emb.name()));
+                leaves.add(new Leaf(columnName, leafBinding));
+            } else if (binding instanceof Bindings.PropBinding.ForeignKey fk) {
+                String columnName = Bindings.qualify(columnPrefix, fk.columnName());
+                String getterCall = chain + "." + fk.getterName() + "()";
+                String leafBinding = columnPrefix.isEmpty()
+                        ? getterCall + " == null ? null : " + getterCall + ".getId()"
+                        : chain + " == null ? null : " + getterCall + " == null ? null : " + getterCall + ".getId()";
+                leaves.add(new Leaf(columnName, leafBinding));
+            } else if (binding instanceof Bindings.PropBinding.ValueObject vo) {
+                String newChain = chain + "." + vo.getterName() + "()";
+                String newPrefix = Bindings.qualify(columnPrefix, vo.name());
+                for (Bindings.PropBinding child : vo.children()) {
+                    flattenLeaves(child, leaves, newChain, newPrefix);
                 }
             }
         }
@@ -861,9 +879,9 @@ final class WriteEmitter {
                 return switch (prop) {
                     case null -> null;
                     case TypeDefinition.Prop.Scalar s ->
-                            new Column(s.name(), ctx.getter(s.name()), ctx.isEnum(s.javaType()));
+                            new Column(s.name(), s.columnName(), ctx.getter(s.name()), ctx.isEnum(s.javaType()));
                     case TypeDefinition.Prop.Association a when a.fkColumn() != null ->
-                            new ForeignKey(a.name(), ctx.getter(a.name()));
+                            new ForeignKey(a.name(), a.fkColumn(), ctx.getter(a.name()));
                     case TypeDefinition.Prop.Association a -> null;
                     case TypeDefinition.Prop.Embedded e when e.definition() != null ->
                             new ValueObject(e.name(), ctx.getter(e.name()), classifyChildren(e.definition(), ctx));
@@ -887,8 +905,16 @@ final class WriteEmitter {
                 return children;
             }
 
-            /** A scalar column: {@code .param(name, owner.getX())}, with enum {@code .name()} handling. */
-            record Column(String name, String getterName, boolean isEnum) implements PropBinding {
+            /**
+             * A scalar column: {@code .param(name, owner.getX())}, with enum {@code .name()} handling.
+             * {@code columnName} is the property's own column — distinct from {@code name}, the write-time
+             * PARAM key {@link #bind} uses (the entity/child-table SQL from {@code SqlBuilder} binds
+             * placeholders by property name, not column name). {@link #bind} itself never reads
+             * {@code columnName}; it is carried so a consumer that binds by COLUMN name instead —
+             * {@code Cascades#flattenLeaves}, the element-collection child-table leaf builder — can share
+             * this same classification without re-deriving it.
+             */
+            record Column(String name, String columnName, String getterName, boolean isEnum) implements PropBinding {
                 @Override
                 public void bind(CodeBlock.Builder body, String columnPrefix, String ownerExpr, String nullGuard) {
                     String paramName = qualify(columnPrefix, name);
@@ -910,8 +936,12 @@ final class WriteEmitter {
                 }
             }
 
-            /** A to-one association's own fk column, bound as the target's id. */
-            record ForeignKey(String name, String getterName) implements PropBinding {
+            /**
+             * A to-one association's own fk column, bound as the target's id. {@code columnName} is the
+             * fk column itself, carried alongside {@code name} (the write-time param key) for the same
+             * reason as {@link Column#columnName}.
+             */
+            record ForeignKey(String name, String columnName, String getterName) implements PropBinding {
                 @Override
                 public void bind(CodeBlock.Builder body, String columnPrefix, String ownerExpr, String nullGuard) {
                     String paramName = qualify(columnPrefix, name);

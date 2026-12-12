@@ -58,6 +58,19 @@ class SqlBuilderBuildTest {
             List.of(new TypeDefinition.Prop.ElementCollection(
                     "tags", "java.util.List", TAG, "order_tags", "order_id")));
 
+    private static final TypeDefinition.Entity VERSIONED = new TypeDefinition.Entity(
+            "demo.Versioned", "versioned",
+            new TypeDefinition.Prop.Id("id", "Long", "id"),
+            new TypeDefinition.Prop.Version("version", "Integer", "version"),
+            List.of(new TypeDefinition.Prop.Scalar("name", "String", "name", true)),
+            List.of(), List.of(), List.of(), List.of());
+
+    private static final TypeDefinition.Entity ID_VERSION_ONLY = new TypeDefinition.Entity(
+            "demo.IdVersionOnly", "id_version_only",
+            new TypeDefinition.Prop.Id("id", "Long", "id"),
+            new TypeDefinition.Prop.Version("version", "Integer", "version"),
+            List.of(), List.of(), List.of(), List.of(), List.of());
+
     private static QueryDefinition model(Kind operation, List<Predicate> predicates,
                                          List<SortSpec> sorts, Window window) {
         return model(operation, predicates, sorts, window, false);
@@ -114,6 +127,40 @@ class SqlBuilderBuildTest {
                 new SqlBuilder(ATTRIBUTES).sql(new QueryDefinition.Update(ResultKind.VOID)));
         assertEquals("DELETE FROM \"order_table\" WHERE \"id\" = :id",
                 new SqlBuilder(ATTRIBUTES).sql(new QueryDefinition.DeleteById(ResultKind.VOID)));
+    }
+
+    @Test
+    void nonVersionedLifecycleStatementsAreUnaffectedByVersionSupport() {
+        // Explicit before/after regression lock for the version-aware update(): a type with no
+        // version prop must render byte-identical UPDATE SQL to what
+        // lifecycleStatementsRenderStraightFromTheTableShape already pins above.
+        assertEquals("UPDATE \"order_table\" SET \"status\" = :status, \"customer_id\" = :customer"
+                        + " WHERE \"id\" = :id",
+                new SqlBuilder(ATTRIBUTES).sql(new QueryDefinition.Update(ResultKind.VOID)));
+    }
+
+    @Test
+    void versionedEntityLifecycleStatementsIncrementAndGuardOnTheVersionColumn() {
+        assertEquals("INSERT INTO \"versioned\" (\"id\", \"version\", \"name\") VALUES (:id, :version, :name)",
+                new SqlBuilder(VERSIONED).sql(new QueryDefinition.Insert(ResultKind.VOID, true)));
+        assertEquals("INSERT INTO \"versioned\" (\"version\", \"name\") VALUES (:version, :name)",
+                new SqlBuilder(VERSIONED).sql(new QueryDefinition.Insert(ResultKind.VOID, false)));
+        assertEquals("UPDATE \"versioned\" SET \"name\" = :name, \"version\" = \"version\" + 1"
+                        + " WHERE \"id\" = :id AND \"version\" = :version",
+                new SqlBuilder(VERSIONED).sql(new QueryDefinition.Update(ResultKind.VOID)));
+    }
+
+    @Test
+    void versionedEntityWithOnlyIdAndVersionStillRendersARealUpdateSet() {
+        // No scalar columns at all: the version increment is the only SET clause, not the
+        // id-echo fallback a non-versioned entity with this shape would need.
+        assertEquals("INSERT INTO \"id_version_only\" (\"id\", \"version\") VALUES (:id, :version)",
+                new SqlBuilder(ID_VERSION_ONLY).sql(new QueryDefinition.Insert(ResultKind.VOID, true)));
+        assertEquals("INSERT INTO \"id_version_only\" (\"version\") VALUES (:version)",
+                new SqlBuilder(ID_VERSION_ONLY).sql(new QueryDefinition.Insert(ResultKind.VOID, false)));
+        assertEquals("UPDATE \"id_version_only\" SET \"version\" = \"version\" + 1"
+                        + " WHERE \"id\" = :id AND \"version\" = :version",
+                new SqlBuilder(ID_VERSION_ONLY).sql(new QueryDefinition.Update(ResultKind.VOID)));
     }
 
     @Test

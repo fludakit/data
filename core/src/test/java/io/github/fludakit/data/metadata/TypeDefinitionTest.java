@@ -241,6 +241,20 @@ class TypeDefinitionTest {
     }
 
     @Test
+    void versionReturnsTheVersionPropertyForEntitiesAndAggregatesAndNullForValueObjects() {
+        // Declared as the sealed interface (not the concrete record), so this dispatches through
+        // TypeDefinition#version() itself, not a record component's own accessor.
+        TypeDefinition book = BOOK;
+        assertEquals("version", book.version().name());
+        TypeDefinition author = AUTHOR;
+        assertNull(author.version());
+        TypeDefinition address = ADDRESS;
+        assertNull(address.version());
+        TypeDefinition tag = TAG;
+        assertNull(tag.version());
+    }
+
+    @Test
     void findPropertyLooksAcrossCategories() {
         assertEquals("id", BOOK.findProperty("id").name());
         assertEquals("title", BOOK.findProperty("title").name());

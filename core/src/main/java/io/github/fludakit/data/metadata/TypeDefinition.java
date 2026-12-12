@@ -31,6 +31,9 @@ public sealed interface TypeDefinition
     /** The identifier property, or {@code null} for value objects. */
     Prop.Id id();
 
+    /** The optimistic-locking version property, or {@code null} when the type has none. */
+    Prop.Version version();
+
     /** Dispatches this type to a {@link Visitor}. */
     <R> R accept(Visitor<R> visitor);
 
@@ -572,6 +575,11 @@ public sealed interface TypeDefinition
         @Override
         public Prop.Id id() {
             return null; // Value objects have no identity
+        }
+
+        @Override
+        public Prop.Version version() {
+            return null; // Value objects have no identity or version
         }
 
         @Override

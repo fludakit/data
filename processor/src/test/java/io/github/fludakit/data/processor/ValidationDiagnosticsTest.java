@@ -619,6 +619,67 @@ class ValidationDiagnosticsTest {
     }
 
     @Test
+    void rejectsEntityWithDuplicateVersionAnnotations() throws Exception {
+        // Two @Version fields would resolve silently to whichever came last in field order, so the
+        // generated UPDATE would increment and guard on a column the author never chose. The
+        // ambiguity must be rejected where it is declared, and the rest of the round must survive.
+        Path sourceDir = Files.createDirectories(workspace.resolve("src/duplicate-version"));
+        Path classesDir = Files.createDirectories(workspace.resolve("classes-duplicate-version"));
+        Path generatedDir = Files.createDirectories(workspace.resolve("generated-duplicate-version"));
+        Files.writeString(sourceDir.resolve("Tag.java"), """
+                package duplicateversion;
+                import io.github.fludakit.data.annotation.Entity;
+                import io.github.fludakit.data.annotation.Identity;
+                import io.github.fludakit.data.annotation.Version;
+                @Entity
+                public class Tag {
+                    @Identity Long id;
+                    @Version Integer version;
+                    @Version Integer revision;
+                    public Long getId() { return id; }
+                    public void setId(Long id) { this.id = id; }
+                    public Integer getVersion() { return version; }
+                    public void setVersion(Integer version) { this.version = version; }
+                    public Integer getRevision() { return revision; }
+                    public void setRevision(Integer revision) { this.revision = revision; }
+                }
+                """);
+        Files.writeString(sourceDir.resolve("Note.java"), """
+                package duplicateversion;
+                import io.github.fludakit.data.annotation.Entity;
+                import io.github.fludakit.data.annotation.Identity;
+                @Entity
+                public class Note {
+                    @Identity Long id;
+                    String text;
+                    public Long getId() { return id; }
+                    public void setId(Long id) { this.id = id; }
+                    public String getText() { return text; }
+                    public void setText(String text) { this.text = text; }
+                }
+                """);
+        Files.writeString(sourceDir.resolve("Notes.java"), """
+                package duplicateversion;
+                import jakarta.data.repository.CrudRepository;
+                import jakarta.data.repository.Repository;
+                @Repository
+                public interface Notes extends CrudRepository<Note, Long> { }
+                """);
+
+        TaskResult result = runTask(sourceDir, classesDir, generatedDir,
+                "Tag.java", "Note.java", "Notes.java");
+
+        assertFalse(result.success(), "an entity with two @Version fields must be rejected");
+        assertTrue(result.diagnostics().stream().anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR
+                        && d.getMessage(Locale.ROOT).contains("multiple @Version")
+                        && d.getSource() != null && d.getSource().getName().endsWith("Tag.java")),
+                "expected a duplicate-version diagnostic located on Tag:"
+                        + System.lineSeparator() + result.diagnostics());
+        assertTrue(Files.exists(generatedDir.resolve("duplicateversion/Notes_.java")),
+                "the valid repository must still be generated after the rejection");
+    }
+
+    @Test
     void qbnMethodWithMorePredicatesThanParametersIsRejected() throws Exception {
         // The QBN parser only sees the method NAME, so nothing compared its predicate count with
         // the declared parameters: findByTitleAndText(String title) compiled into SQL with :title

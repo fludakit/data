@@ -324,16 +324,25 @@ public final class QueryCompiler {
 
     public static SqlFragment update(SqlDialect dialect, TypeDefinition typeModel) {
         String idCol = dialect.quoteIdentifier(typeModel.idColumn());
+        TypeDefinition.Prop.Version versionProp = typeModel.version();
         String sets = typeModel.columns().stream()
                 .filter(c -> !c.column().equals(typeModel.idColumn()))
+                .filter(c -> versionProp == null || !c.column().equals(versionProp.columnName()))
                 .map(c -> dialect.quoteIdentifier(c.column()) + " = :" + paramName(attributePath(typeModel, c)))
                 .collect(Collectors.joining(", "));
+        String where = idCol + " = :id";
+        if (versionProp != null) {
+            String versionCol = dialect.quoteIdentifier(versionProp.columnName());
+            sets = sets.isEmpty() ? versionCol + " = " + versionCol + " + 1"
+                    : sets + ", " + versionCol + " = " + versionCol + " + 1";
+            where = where + " AND " + versionCol + " = :version";
+        }
         if (sets.isEmpty()) {
             return new SqlFragment.Opaque("UPDATE " + dialect.quoteIdentifier(typeModel.tableName())
-                    + " SET " + idCol + " = " + idCol + " WHERE " + idCol + " = :id");
+                    + " SET " + idCol + " = " + idCol + " WHERE " + where);
         }
         return new SqlFragment.Opaque("UPDATE " + dialect.quoteIdentifier(typeModel.tableName())
-                + " SET " + sets + " WHERE " + idCol + " = :id");
+                + " SET " + sets + " WHERE " + where);
     }
 
     public static SqlFragment deleteById(SqlDialect dialect, TypeDefinition typeModel) {

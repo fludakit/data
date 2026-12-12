@@ -6,6 +6,7 @@ import io.github.fludakit.data.annotation.Association;
 import io.github.fludakit.data.annotation.Entity;
 import io.github.fludakit.data.annotation.Identity;
 import io.github.fludakit.data.annotation.ValueObject;
+import io.github.fludakit.data.annotation.Version;
 import io.github.fludakit.data.metadata.TypeDefinition;
 import io.github.fludakit.data.processor.support.Diagnostics;
 
@@ -116,6 +117,8 @@ final class TypeDefinitionScanner {
         Props props = Props.create();
         TypeDefinition.Prop.Id idProp = null;
         String annotatedIdName = null;
+        TypeDefinition.Prop.Version versionProp = null;
+        String annotatedVersionName = null;
         int declarationOrder = 0;
 
         for (Element member : elements.getAllMembers(type)) {
@@ -137,6 +140,13 @@ final class TypeDefinitionScanner {
                 idProp = buildIdProp(fieldName, fieldType);
             } else if (idProp == null && isNamedId(field)) {
                 idProp = buildIdProp(fieldName, fieldType);
+            } else if (hasVersionAnnotation(field)) {
+                if (annotatedVersionName != null) {
+                    throw new IllegalArgumentException("Entity " + fqn + " declares multiple @Version fields ('"
+                            + annotatedVersionName + "', '" + fieldName + "'); keep exactly one");
+                }
+                annotatedVersionName = fieldName;
+                versionProp = buildVersionProp(fieldName, fieldType);
             } else if (isVO) {
                 classifyVOField(field, props, fieldOrder);
             } else {
@@ -152,7 +162,7 @@ final class TypeDefinitionScanner {
                         + " declares no identifier property; annotate a field with @Identity");
             }
             definition = new TypeDefinition.Aggregate(
-                    fqn, tableName, idProp, null,
+                    fqn, tableName, idProp, versionProp,
                     props.scalars(), props.embedded(), props.associations(), props.entityCollections(),
                     props.elementCollections());
         } else if (isEntity) {
@@ -161,7 +171,7 @@ final class TypeDefinitionScanner {
                         + " declares no identifier property; annotate a field with @Identity");
             }
             definition = new TypeDefinition.Entity(
-                    fqn, tableName, idProp, null,
+                    fqn, tableName, idProp, versionProp,
                     props.scalars(), props.embedded(), props.associations(), props.entityCollections(),
                     props.elementCollections());
         } else {
@@ -198,6 +208,16 @@ final class TypeDefinitionScanner {
 
     private static boolean hasIdentityAnnotation(VariableElement field) {
         return field.getAnnotation(Identity.class) != null;
+    }
+
+    private TypeDefinition.Prop.Version buildVersionProp(String fieldName, TypeMirror fieldType) {
+        String typeFqn = typeFqn(fieldType);
+        String columnName = Names.toSnakeCase(fieldName);
+        return new TypeDefinition.Prop.Version(fieldName, typeFqn, columnName);
+    }
+
+    private static boolean hasVersionAnnotation(VariableElement field) {
+        return field.getAnnotation(Version.class) != null;
     }
 
     private static boolean isNamedId(VariableElement field) {

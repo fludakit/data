@@ -1,6 +1,5 @@
 # Optimistic Locking with @Version
 
-!!! warning "Not implemented yet"
-    Optimistic locking is on the roadmap but is **not supported** in the current version. The `@Version` attribute is not recognized, and concurrent updates are last-write-wins — a stale update is not detected or rejected. The Jakarta Data TCK's `@Version` suites are excluded from the conformance run for this reason.
+`@Version` marks the field holding an entity's optimistic-locking version. The generated `UPDATE` both increments it and guards the statement with a `WHERE ... AND version = :version` predicate, so a save or update that no longer matches the row's current version affects zero rows and raises `jakarta.data.exceptions.OptimisticLockingFailureException` instead of silently overwriting it. A versioned entity's `save` always takes this checked update path, never a dialect's one-statement upsert — there is no opt-out.
 
-The intended design is a version column on the entity that the generated `UPDATE` both increments and guards with a `WHERE … AND version = :expected` predicate, failing the update when the row changed underneath you. Until this lands, do not rely on a version field for concurrency control. Track progress in the [issue tracker](https://github.com/fludakit/data/issues).
+Track progress and remaining scope in the [issue tracker](https://github.com/fludakit/data/issues).

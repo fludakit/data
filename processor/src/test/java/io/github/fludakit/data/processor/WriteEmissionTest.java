@@ -1490,4 +1490,180 @@ class WriteEmissionTest {
                 "the keyholder roundtrip must still read the generated key back, binding nothing:"
                         + System.lineSeparator() + impl);
     }
+
+    // ------------------------------------------------------------------ optimistic locking
+
+    @Test
+    void versionedEntityUpdateChecksAffectedRowsAndIncrementsTheVersionLocally() throws Exception {
+        // A stale caller's UPDATE must affect zero rows rather than silently overwrite a row someone
+        // else already changed; the generated code checks the affected-row count, throws when it is
+        // zero, and only then advances the in-memory version to match what the database now holds.
+        Path sourceDir = Files.createDirectories(workspace.resolve("src/verlock-update"));
+        Path classesDir = Files.createDirectories(workspace.resolve("classes-verlock-update"));
+        Path generatedDir = Files.createDirectories(workspace.resolve("generated-verlock-update"));
+
+        Files.writeString(sourceDir.resolve("Widget.java"), """
+                package verlockupdate;
+                import io.github.fludakit.data.annotation.Entity;
+                import io.github.fludakit.data.annotation.Identity;
+                import io.github.fludakit.data.annotation.Version;
+                @Entity
+                public class Widget {
+                    @Identity Long id;
+                    @Version Integer version;
+                    String name;
+                    public Long getId() { return id; }
+                    public void setId(Long id) { this.id = id; }
+                    public Integer getVersion() { return version; }
+                    public void setVersion(Integer version) { this.version = version; }
+                    public String getName() { return name; }
+                    public void setName(String name) { this.name = name; }
+                }
+                """);
+        Files.writeString(sourceDir.resolve("Widgets.java"), """
+                package verlockupdate;
+                import jakarta.data.repository.CrudRepository;
+                import jakarta.data.repository.Repository;
+                @Repository
+                public interface Widgets extends CrudRepository<Widget, Long> { }
+                """);
+
+        compile(sourceDir, classesDir, generatedDir, "Widget.java", "Widgets.java");
+        String impl = sqlFlat(generatedDir.resolve("verlockupdate/Widgets_.java"));
+
+        assertTrue(impl.contains("UPDATE = \"UPDATE \"widgets\" SET \"name\" = :name, \"version\" = \"version\" + 1"
+                        + " WHERE \"id\" = :id AND \"version\" = :version\""),
+                "a versioned UPDATE must exclude the version column from SET, increment it in place,"
+                        + " and guard the WHERE on the caller's own version:" + System.lineSeparator() + impl);
+
+        String updateBody = bodyOf(impl, "S update(S entity) {");
+        assertTrue(updateBody.contains("int rows = jdbcClient.sql(UPDATE).param(\"name\", entity.getName())"
+                        + ".param(\"id\", entity.getId()).param(\"version\", entity.getVersion()).update();"),
+                "the update must capture the affected row count and bind the caller's own version:"
+                        + System.lineSeparator() + updateBody);
+        assertTrue(updateBody.contains("if (rows == 0) {"
+                        + " throw new OptimisticLockingFailureException(\"Optimistic locking failure updating Widget"
+                        + " id=\" + entity.getId()); }"),
+                "zero affected rows must raise OptimisticLockingFailureException:"
+                        + System.lineSeparator() + updateBody);
+        assertTrue(updateBody.contains("entity.setVersion(entity.getVersion() + 1);"),
+                "a successful update must advance the entity's own version to match the database:"
+                        + System.lineSeparator() + updateBody);
+    }
+
+    @Test
+    void versionedEntityInsertBindsTheInitialVersionInBothIdBranches() throws Exception {
+        Path sourceDir = Files.createDirectories(workspace.resolve("src/verlock-insert"));
+        Path classesDir = Files.createDirectories(workspace.resolve("classes-verlock-insert"));
+        Path generatedDir = Files.createDirectories(workspace.resolve("generated-verlock-insert"));
+
+        Files.writeString(sourceDir.resolve("Widget.java"), """
+                package verlockinsert;
+                import io.github.fludakit.data.annotation.Entity;
+                import io.github.fludakit.data.annotation.Identity;
+                import io.github.fludakit.data.annotation.Version;
+                @Entity
+                public class Widget {
+                    @Identity Long id;
+                    @Version Integer version;
+                    String name;
+                    public Long getId() { return id; }
+                    public void setId(Long id) { this.id = id; }
+                    public Integer getVersion() { return version; }
+                    public void setVersion(Integer version) { this.version = version; }
+                    public String getName() { return name; }
+                    public void setName(String name) { this.name = name; }
+                }
+                """);
+        Files.writeString(sourceDir.resolve("Widgets.java"), """
+                package verlockinsert;
+                import jakarta.data.repository.CrudRepository;
+                import jakarta.data.repository.Repository;
+                @Repository
+                public interface Widgets extends CrudRepository<Widget, Long> { }
+                """);
+
+        compile(sourceDir, classesDir, generatedDir, "Widget.java", "Widgets.java");
+        String impl = sqlFlat(generatedDir.resolve("verlockinsert/Widgets_.java"));
+
+        assertTrue(impl.contains("INSERT = \"INSERT INTO \"widgets\" (\"version\", \"name\") VALUES (:version, :name)\""),
+                "the null-id insert must still carry the version column:" + System.lineSeparator() + impl);
+        assertTrue(impl.contains("INSERT_WITH_ID = \"INSERT INTO \"widgets\" (\"id\", \"version\", \"name\")"
+                        + " VALUES (:id, :version, :name)\""),
+                "the with-id insert must carry id, version, and the scalar in declaration order:"
+                        + System.lineSeparator() + impl);
+
+        String insertBody = bodyOf(impl, "S insert(S entity) {");
+        assertTrue(insertBody.contains("jdbcClient.sql(INSERT).param(\"name\", entity.getName())"
+                        + ".param(\"version\", entity.getVersion()).update(keys);"),
+                "the null-id branch must bind the caller's initial version:" + System.lineSeparator() + insertBody);
+        assertTrue(insertBody.contains("jdbcClient.sql(INSERT_WITH_ID).param(\"id\", entity.getId())"
+                        + ".param(\"version\", entity.getVersion()).param(\"name\", entity.getName()).update();"),
+                "the with-id branch must bind the caller's initial version:" + System.lineSeparator() + insertBody);
+    }
+
+    @Test
+    void versionedEntitySaveForcesTheNonUpsertPathEvenOnAnUpsertCapableDialect() throws Exception {
+        // H2 declares a one-statement MERGE upsert, which a non-versioned save would use; a
+        // versioned entity must still go through the checked UPDATE path so a stale save is
+        // rejected rather than silently merged over someone else's write.
+        Path sourceDir = Files.createDirectories(workspace.resolve("src/verlock-save"));
+        Path classesDir = Files.createDirectories(workspace.resolve("classes-verlock-save"));
+        Path generatedDir = Files.createDirectories(workspace.resolve("generated-verlock-save"));
+
+        Files.writeString(sourceDir.resolve("Widget.java"), """
+                package verlocksave;
+                import io.github.fludakit.data.annotation.Entity;
+                import io.github.fludakit.data.annotation.Identity;
+                import io.github.fludakit.data.annotation.Version;
+                @Entity
+                public class Widget {
+                    @Identity Long id;
+                    @Version Integer version;
+                    String name;
+                    public Long getId() { return id; }
+                    public void setId(Long id) { this.id = id; }
+                    public Integer getVersion() { return version; }
+                    public void setVersion(Integer version) { this.version = version; }
+                    public String getName() { return name; }
+                    public void setName(String name) { this.name = name; }
+                }
+                """);
+        Files.writeString(sourceDir.resolve("Widgets.java"), """
+                package verlocksave;
+                import jakarta.data.repository.CrudRepository;
+                import jakarta.data.repository.Repository;
+                @Repository
+                public interface Widgets extends CrudRepository<Widget, Long> { }
+                """);
+
+        compile(sourceDir, classesDir, generatedDir, "Widget.java", "Widgets.java");
+        String impl = sqlFlat(generatedDir.resolve("verlocksave/Widgets_.java"));
+
+        assertFalse(impl.contains("UPSERT ="),
+                "a versioned entity must never register a one-statement upsert constant:"
+                        + System.lineSeparator() + impl);
+        assertTrue(impl.contains("UPDATE_FOR_SAVE = \"UPDATE \"widgets\" SET \"name\" = :name,"
+                        + " \"version\" = \"version\" + 1 WHERE \"id\" = :id AND \"version\" = :version\""),
+                "save must fall back to the same checked UPDATE shape as update():"
+                        + System.lineSeparator() + impl);
+
+        String saveBody = bodyOf(impl, "S save(S entity) {");
+        assertTrue(saveBody.contains("int rows = jdbcClient.sql(UPDATE_FOR_SAVE).param(\"id\", entity.getId())"
+                        + ".param(\"version\", entity.getVersion()).param(\"name\", entity.getName()).update();"),
+                "the id-present branch must bind id, version, and the scalar, then check the row count:"
+                        + System.lineSeparator() + saveBody);
+        assertTrue(saveBody.contains("if (rows == 0) {"
+                        + " throw new OptimisticLockingFailureException(\"Optimistic locking failure updating Widget"
+                        + " id=\" + entity.getId()); }"),
+                "zero affected rows must raise OptimisticLockingFailureException:"
+                        + System.lineSeparator() + saveBody);
+        assertTrue(saveBody.contains("entity.setVersion(entity.getVersion() + 1);"),
+                "a successful save-as-update must advance the entity's own version:"
+                        + System.lineSeparator() + saveBody);
+        assertTrue(saveBody.contains("jdbcClient.sql(INSERT).param(\"name\", entity.getName())"
+                        + ".param(\"version\", entity.getVersion()).update(keys);"),
+                "the null-id branch must still insert and bind the initial version:"
+                        + System.lineSeparator() + saveBody);
+    }
 }

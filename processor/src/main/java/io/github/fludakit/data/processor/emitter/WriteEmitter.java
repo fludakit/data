@@ -52,6 +52,9 @@ final class WriteEmitter {
     private static final ClassName GENERATED_KEY_HOLDER =
             ClassName.get("io.github.fludakit.jdbc.support", "GeneratedKeyHolder");
 
+    private static final ClassName OPTIMISTIC_LOCKING_FAILURE_EXCEPTION =
+            ClassName.get("jakarta.data.exceptions", "OptimisticLockingFailureException");
+
     WriteEmitter(SqlDialect dialect, SqlFormat format, Types types, Elements elements,
                         DeclaredType baseRepositoryType, DeclaredType repositoryOwnType) {
         this.dialect = dialect;
@@ -110,7 +113,8 @@ final class WriteEmitter {
                 : method.parameters().getFirst().getSimpleName().toString();
         TypeDefinition.Prop.Id idProp = entity.id();
         String idTypeFqn = idProp != null ? idProp.javaType() : "java.lang.Long";
-        boolean hasUpsert = dialect.upsertForm() != UpsertForm.NONE;
+        TypeDefinition.Prop.Version versionProp = entity.version();
+        boolean hasUpsert = dialect.upsertForm() != UpsertForm.NONE && versionProp == null;
 
         CascadePlan plan = CascadePlan.of(ctx.entity(), method.writeKind());
 
@@ -150,12 +154,27 @@ final class WriteEmitter {
                 GENERATED_KEY_HOLDER);
         body.add("    $L.sql($L)", locals.jdbcClient(), insertConstName);
         bindings.appendNonIdBindings(body, entity, entityVar);
+        if (versionProp != null) {
+            body.add(".param($S, $L.getVersion())", versionProp.name(), entityVar);
+        }
         body.add(".update($L);\n", keysVar);
         bindings.applyGeneratedKey(body, entityVar, keysVar, idTypeFqn);
         body.add("} else {\n");
-        body.add("    $L.sql($L)", locals.jdbcClient(), upsertConstName);
-        bindings.appendAllBindings(body, entity, entityVar);
-        body.add(".update();\n");
+        if (versionProp == null) {
+            body.add("    $L.sql($L)", locals.jdbcClient(), upsertConstName);
+            bindings.appendAllBindings(body, entity, entityVar);
+            body.add(".update();\n");
+        } else {
+            String rowsVar = locals.name("rows");
+            body.add("    int $L = $L.sql($L)", rowsVar, locals.jdbcClient(), upsertConstName);
+            bindings.appendAllBindings(body, entity, entityVar);
+            body.add(".update();\n");
+            body.add("    if ($L == 0) {\n", rowsVar);
+            body.add("        throw new $T($S + $L.getId());\n", OPTIMISTIC_LOCKING_FAILURE_EXCEPTION,
+                    "Optimistic locking failure updating " + simpleTypeName(entity.typeName()) + " id=", entityVar);
+            body.add("    }\n");
+            body.add("    $L.setVersion($L.getVersion() + 1);\n", entityVar, entityVar);
+        }
         body.add("}");
 
         builder.addCode(ExceptionTranslation.wrap(body.build(), locals.name("e")));
@@ -182,6 +201,7 @@ final class WriteEmitter {
                 : method.parameters().getFirst().getSimpleName().toString();
         TypeDefinition.Prop.Id idProp = entity.id();
         String idTypeFqn = idProp != null ? idProp.javaType() : "java.lang.Long";
+        TypeDefinition.Prop.Version versionProp = entity.version();
 
         CascadePlan plan = CascadePlan.of(ctx.entity(), method.writeKind());
 
@@ -206,6 +226,9 @@ final class WriteEmitter {
                 GENERATED_KEY_HOLDER);
         body.add("    $L.sql($L)", locals.jdbcClient(), insertWithoutId);
         bindings.appendNonIdBindings(body, entity, entityVar);
+        if (versionProp != null) {
+            body.add(".param($S, $L.getVersion())", versionProp.name(), entityVar);
+        }
         body.add(".update($L);\n", keysVar);
         bindings.applyGeneratedKey(body, entityVar, keysVar, idTypeFqn);
         body.add("} else {\n");
@@ -247,9 +270,23 @@ final class WriteEmitter {
         CodeBlock.Builder body = CodeBlock.builder();
         boolean returnsEntity = method.resultKind() == ResultKind.SINGLE;
 
-        body.add("$L.sql($L)", locals.jdbcClient(), constName);
-        bindings.appendNonIdBindings(body, entity, entityVar);
-        body.add(".param($S, $L.getId()).update();\n", "id", entityVar);
+        TypeDefinition.Prop.Version versionProp = entity.version();
+        if (versionProp == null) {
+            body.add("$L.sql($L)", locals.jdbcClient(), constName);
+            bindings.appendNonIdBindings(body, entity, entityVar);
+            body.add(".param($S, $L.getId()).update();\n", "id", entityVar);
+        } else {
+            String rowsVar = locals.name("rows");
+            body.add("int $L = $L.sql($L)", rowsVar, locals.jdbcClient(), constName);
+            bindings.appendNonIdBindings(body, entity, entityVar);
+            body.add(".param($S, $L.getId()).param($S, $L.getVersion()).update();\n",
+                    "id", entityVar, "version", entityVar);
+            body.add("if ($L == 0) {\n", rowsVar);
+            body.add("    throw new $T($S + $L.getId());\n", OPTIMISTIC_LOCKING_FAILURE_EXCEPTION,
+                    "Optimistic locking failure updating " + simpleTypeName(entity.typeName()) + " id=", entityVar);
+            body.add("}\n");
+            body.add("$L.setVersion($L.getVersion() + 1);\n", entityVar, entityVar);
+        }
 
         for (CascadeStep step : plan.steps()) {
             cascades.emitPostCascadeStep(step, ctx, entityVar, locals, code -> {
@@ -341,6 +378,15 @@ final class WriteEmitter {
         if (method.parameters().isEmpty()) return "id";
         String paramName = method.parameters().getFirst().getSimpleName().toString();
         return method.firstParameterIsEntity(entity) ? paramName + ".getId()" : paramName;
+    }
+
+    /**
+     * The simple name of {@code fqn}, for a readable {@code OptimisticLockingFailureException}
+     * message; computed once here at generation time rather than at runtime off the entity.
+     */
+    private static String simpleTypeName(String fqn) {
+        int dot = fqn.lastIndexOf('.');
+        return dot < 0 ? fqn : fqn.substring(dot + 1);
     }
 
     /**
@@ -774,6 +820,10 @@ final class WriteEmitter {
             TypeDefinition.Prop.Id idProp = entity.id();
             if (idProp != null) {
                 body.add(".param($S, $L.getId())", idProp.name(), varName);
+            }
+            TypeDefinition.Prop.Version versionProp = entity.version();
+            if (versionProp != null) {
+                body.add(".param($S, $L.getVersion())", versionProp.name(), varName);
             }
             appendPropBindings(body, entity, varName);
         }

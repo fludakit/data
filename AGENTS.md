@@ -144,4 +144,7 @@ Annotations live in `io.github.fludakit.data.annotation`.
   element collections. A Java `record` used that way counts as a value object without the annotation.
 - `@Identity` marks the identifier. A null id on save or insert means the database generates it.
 - No `@Embedded` / `@ElementCollection` markers: classification comes from type shape and ownership.
-- `@Version` (optimistic locking) is planned, not implemented.
+- `@Version` marks the optimistic-locking version field. The generated `UPDATE` increments it and
+  guards the `WHERE` clause on the caller's own value; a `save`/`update` that affects zero rows
+  throws `jakarta.data.exceptions.OptimisticLockingFailureException`. A versioned entity's `save`
+  always takes the checked update path, never a dialect's one-statement upsert.

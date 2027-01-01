@@ -556,7 +556,8 @@ public sealed interface TypeDefinition
             List<Prop.Embedded> embedded,
             List<Prop.Association> associations,
             List<Prop.EntityCollection> entityCollections,
-            List<Prop.ElementCollection> elementCollections
+            List<Prop.ElementCollection> elementCollections,
+            boolean recordBacked
     ) implements TypeDefinition {
 
         public ValueObject {
@@ -565,6 +566,16 @@ public sealed interface TypeDefinition
             associations = List.copyOf(associations);
             entityCollections = List.copyOf(entityCollections);
             elementCollections = List.copyOf(elementCollections);
+        }
+
+        /**
+         * Compatibility constructor: defaults {@code recordBacked} to {@code false}, for every
+         * call site built before a plain {@code record} could back a value object (issue #4).
+         */
+        public ValueObject(String typeName, List<Prop.Scalar> scalars, List<Prop.Embedded> embedded,
+                           List<Prop.Association> associations, List<Prop.EntityCollection> entityCollections,
+                           List<Prop.ElementCollection> elementCollections) {
+            this(typeName, scalars, embedded, associations, entityCollections, elementCollections, false);
         }
 
         @Override

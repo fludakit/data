@@ -641,9 +641,15 @@ final class WriteEmitter {
             if (elementType == null) return CodeBlock.builder().build();
 
             String elementVar = locals.name("element");
+            // A record-backed element type's own top-level properties read back through the bare
+            // accessor (issue #4); they are always scalars only (nested embedding, associations and
+            // list fields are all rejected inside a record VO at scan time), but classifying through
+            // the SAME record-aware overload keeps this in one place rather than re-deriving it.
+            boolean elementRecordBacked = elementType instanceof TypeDefinition.ValueObject elementVo
+                    && elementVo.recordBacked();
             List<Leaf> leaves = new ArrayList<>();
             for (TypeDefinition.Prop prop : elementType.properties()) {
-                Bindings.PropBinding binding = Bindings.PropBinding.classify(prop, bindings);
+                Bindings.PropBinding binding = Bindings.PropBinding.classify(prop, bindings, elementRecordBacked);
                 if (binding != null) {
                     flattenLeaves(binding, leaves, elementVar, "");
                 }
@@ -923,18 +929,36 @@ final class WriteEmitter {
              * Classifies {@code prop}, or returns {@code null} when it contributes no write binding at all.
              * {@code ctx} supplies {@link Bindings#getter} and {@link Bindings#isEnum}, baked into the
              * returned binding (and, for {@link ValueObject}, into its whole classified child tree) so
-             * {@link #bind} never needs {@code ctx} again.
+             * {@link #bind} never needs {@code ctx} again. Every caller outside this file uses THIS
+             * overload, which is never itself a property of a record-backed value object (an
+             * entity/aggregate owner can never be one), so it always classifies with the ordinary
+             * {@code getXxx()} accessor.
              */
             static PropBinding classify(TypeDefinition.Prop prop, Bindings ctx) {
+                return classify(prop, ctx, false);
+            }
+
+            /**
+             * The real classifier. {@code ownerRecordBacked} is {@code true} exactly when {@code prop} is
+             * itself a property of a record-backed value object, in which case its accessor is the BARE
+             * property name (issue #4's record shape), not a {@code getXxx()} getter — {@link Bindings#getter}
+             * is parameterized on this flag rather than gaining a fourth {@link PropBinding} variant. Two
+             * callers flip it to {@code true}: {@link #classifyChildren}, recursing into an embedded value
+             * object's own children when THAT value object is record-backed, and {@code Cascades}'s
+             * element-collection leaf flattening, classifying a record-backed element type's OWN top-level
+             * properties the same way. Every other caller keeps using the 2-arg overload above, which is
+             * always {@code false}.
+             */
+            static PropBinding classify(TypeDefinition.Prop prop, Bindings ctx, boolean ownerRecordBacked) {
                 return switch (prop) {
                     case null -> null;
-                    case TypeDefinition.Prop.Scalar s ->
-                            new Column(s.name(), s.columnName(), ctx.getter(s.name()), ctx.isEnum(s.javaType()));
-                    case TypeDefinition.Prop.Association a when a.fkColumn() != null ->
-                            new ForeignKey(a.name(), a.fkColumn(), ctx.getter(a.name()));
+                    case TypeDefinition.Prop.Scalar s -> new Column(s.name(), s.columnName(),
+                            ctx.getter(s.name(), ownerRecordBacked), ctx.isEnum(s.javaType()));
+                    case TypeDefinition.Prop.Association a when a.fkColumn() != null -> new ForeignKey(
+                            a.name(), a.fkColumn(), ctx.getter(a.name(), ownerRecordBacked));
                     case TypeDefinition.Prop.Association a -> null;
-                    case TypeDefinition.Prop.Embedded e when e.definition() != null ->
-                            new ValueObject(e.name(), ctx.getter(e.name()), classifyChildren(e.definition(), ctx));
+                    case TypeDefinition.Prop.Embedded e when e.definition() != null -> new ValueObject(
+                            e.name(), ctx.getter(e.name(), ownerRecordBacked), classifyChildren(e.definition(), ctx));
                     case TypeDefinition.Prop.Embedded e -> null;
                     case TypeDefinition.Prop.Id id -> null;
                     case TypeDefinition.Prop.EntityCollection ec -> null;
@@ -943,11 +967,18 @@ final class WriteEmitter {
                 };
             }
 
-            /** Classifies every child property of an embedded value object, dropping the ones that bind nothing. */
+            /**
+             * Classifies every child property of an embedded value object, dropping the ones that bind
+             * nothing. {@code definition} is the EMBEDDED value object whose children these are, so its
+             * own {@link TypeDefinition.ValueObject#recordBacked()} — when it is one; an
+             * {@code EntityCollection}'s definition never is — decides whether every child below reads
+             * back through a bare record accessor or an ordinary getter.
+             */
             private static List<PropBinding> classifyChildren(TypeDefinition definition, Bindings ctx) {
+                boolean recordBacked = definition instanceof TypeDefinition.ValueObject vo && vo.recordBacked();
                 List<PropBinding> children = new ArrayList<>();
                 for (TypeDefinition.Prop child : definition.properties()) {
-                    PropBinding binding = classify(child, ctx);
+                    PropBinding binding = classify(child, ctx, recordBacked);
                     if (binding != null) {
                         children.add(binding);
                     }
@@ -1085,6 +1116,16 @@ final class WriteEmitter {
 
         String getter(String propertyName) {
             return "get" + Character.toUpperCase(propertyName.charAt(0)) + propertyName.substring(1);
+        }
+
+        /**
+         * {@code recordBacked} selects the accessor shape: a record's component has no {@code getXxx()}
+         * — its accessor IS the bare property name (issue #4). {@code false} reproduces the ordinary
+         * {@link #getter(String)} above exactly, so every pre-existing caller (none of which pass this
+         * flag) is unaffected.
+         */
+        String getter(String propertyName, boolean recordBacked) {
+            return recordBacked ? propertyName : getter(propertyName);
         }
 
         boolean isEnum(String typeFqn) {

@@ -482,10 +482,12 @@ class ValidationDiagnosticsTest {
     }
 
     @Test
-    void voListOfUnannotatedRecordsIsRejectedUntilRecordSupportLands() throws Exception {
-        // Implicit record value objects are tracked in #4 (row mappers and write paths are still
-        // setter/getter-based). Until then an unannotated record element must be rejected with a
-        // located diagnostic naming the gap, not crash the scan with a missing-identifier throw.
+    void voListOfUnannotatedRecordsIsAcceptedAsElementCollection() throws Exception {
+        // Issue #4 lands: a plain record now counts as an implicit value object wherever a
+        // @ValueObject is usable as an embedded field or an element-collection element type. This
+        // element-collection shape used to be rejected until record support landed (see git
+        // history for the rejection this test once pinned); it must now compile cleanly, with a
+        // row mapper generated for the record element type same as for a class-based one.
         Path sourceDir = Files.createDirectories(workspace.resolve("src/vo-list-record"));
         Path classesDir = Files.createDirectories(workspace.resolve("classes-vo-list-record"));
         Path generatedDir = Files.createDirectories(workspace.resolve("generated-vo-list-record"));
@@ -497,14 +499,173 @@ class ValidationDiagnosticsTest {
         TaskResult result = runTask(sourceDir, classesDir, generatedDir,
                 "Track.java", "Cue.java", "Note.java", "Notes.java");
 
-        assertFalse(result.success(), "an unannotated record element must be rejected until #4 lands");
-        assertTrue(result.diagnostics().stream().anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR
-                        && d.getMessage(Locale.ROOT).contains("record")
-                        && d.getSource() != null && d.getSource().getName().endsWith("Track.java")),
-                "expected a located record-support diagnostic on Track:"
-                        + System.lineSeparator() + result.diagnostics());
+        assertTrue(result.success(), "a plain record element-collection element is now supported (issue #4):"
+                + System.lineSeparator() + result.diagnostics());
+        assertTrue(Files.exists(generatedDir.resolve("volistrecord/CueRowMapper.java")),
+                "the record element type must get its own row mapper, same as a class-based VO element");
         assertTrue(Files.exists(generatedDir.resolve("volistrecord/Notes_.java")),
                 "the other repository in the same round must still be generated");
+    }
+
+    @Test
+    void recordElementCollectionWithNestedEmbeddedValueObjectIsRejected() throws Exception {
+        // Scoped rejection (issue #4): nested embedding inside a record value object is out of
+        // scope for this pass, whether the nested type is itself a record or a class-based
+        // @ValueObject. Record-in-record and record-embedding-class-VO are both covered by the
+        // SAME check, so one fixture (a nested record) stands in for both.
+        Path sourceDir = Files.createDirectories(workspace.resolve("src/vo-list-record-nested"));
+        Path classesDir = Files.createDirectories(workspace.resolve("classes-vo-list-record-nested"));
+        Path generatedDir = Files.createDirectories(workspace.resolve("generated-vo-list-record-nested"));
+        writeVoListFixture(sourceDir, "volistrecordnested", """
+                package volistrecordnested;
+                public record Cue(String label, Location location) { }
+                """);
+        Files.writeString(sourceDir.resolve("Location.java"), """
+                package volistrecordnested;
+                public record Location(double lat, double lon) { }
+                """);
+
+        TaskResult result = runTask(sourceDir, classesDir, generatedDir,
+                "Track.java", "Cue.java", "Location.java", "Note.java", "Notes.java");
+
+        assertFalse(result.success(), "a record embedding another value object must be rejected");
+        assertTrue(result.diagnostics().stream().anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR
+                        && d.getMessage(Locale.ROOT).contains("cannot embed another value object")
+                        && d.getSource() != null && d.getSource().getName().endsWith("Cue.java")),
+                "expected a located nested-embedding diagnostic on Cue:"
+                        + System.lineSeparator() + result.diagnostics());
+    }
+
+    @Test
+    void recordElementCollectionFieldAnnotatedAssociationIsRejected() throws Exception {
+        // Scoped rejection (issue #4): a record field annotated @Association is out of scope.
+        Path sourceDir = Files.createDirectories(workspace.resolve("src/vo-list-record-assoc"));
+        Path classesDir = Files.createDirectories(workspace.resolve("classes-vo-list-record-assoc"));
+        Path generatedDir = Files.createDirectories(workspace.resolve("generated-vo-list-record-assoc"));
+        writeVoListFixture(sourceDir, "volistrecordassoc", """
+                package volistrecordassoc;
+                import io.github.fludakit.data.annotation.Association;
+                public record Cue(String label, @Association Singer singer) { }
+                """);
+        Files.writeString(sourceDir.resolve("Singer.java"), """
+                package volistrecordassoc;
+                import io.github.fludakit.data.annotation.Entity;
+                import io.github.fludakit.data.annotation.Identity;
+                @Entity
+                public class Singer {
+                    @Identity Long id;
+                    public Long getId() { return id; }
+                    public void setId(Long id) { this.id = id; }
+                }
+                """);
+
+        TaskResult result = runTask(sourceDir, classesDir, generatedDir,
+                "Track.java", "Cue.java", "Singer.java", "Note.java", "Notes.java");
+
+        assertFalse(result.success(), "a record field annotated @Association must be rejected");
+        assertTrue(result.diagnostics().stream().anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR
+                        && d.getMessage(Locale.ROOT).contains("cannot be annotated @Association")
+                        && d.getSource() != null && d.getSource().getName().endsWith("Cue.java")),
+                "expected a located @Association diagnostic on Cue:"
+                        + System.lineSeparator() + result.diagnostics());
+    }
+
+    @Test
+    void recordElementCollectionWithListFieldIsRejected() throws Exception {
+        // Scoped rejection (issue #4): a record containing a List<X> field of its own is out of
+        // scope for this pass (only the OWNER's List<Cue> becomes the element collection; Cue's
+        // own fields may not themselves be list-valued).
+        Path sourceDir = Files.createDirectories(workspace.resolve("src/vo-list-record-list"));
+        Path classesDir = Files.createDirectories(workspace.resolve("classes-vo-list-record-list"));
+        Path generatedDir = Files.createDirectories(workspace.resolve("generated-vo-list-record-list"));
+        writeVoListFixture(sourceDir, "volistrecordlist", """
+                package volistrecordlist;
+                import java.util.List;
+                public record Cue(String label, List<String> tags) { }
+                """);
+
+        TaskResult result = runTask(sourceDir, classesDir, generatedDir,
+                "Track.java", "Cue.java", "Note.java", "Notes.java");
+
+        assertFalse(result.success(), "a record with a List-valued field must be rejected");
+        assertTrue(result.diagnostics().stream().anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR
+                        && d.getMessage(Locale.ROOT).contains("cannot be a List")
+                        && d.getSource() != null && d.getSource().getName().endsWith("Cue.java")),
+                "expected a located List-field diagnostic on Cue:"
+                        + System.lineSeparator() + result.diagnostics());
+    }
+
+    @Test
+    void recordElementCollectionWithIdShapedFieldIsRejected() throws Exception {
+        // Reinforces the entity/aggregate rejection at the field level (issue #4): a record that
+        // slips through as a VO-scanned type but happens to carry an id-shaped field must still be
+        // rejected, not silently treated as a value object missing its identifier.
+        Path sourceDir = Files.createDirectories(workspace.resolve("src/vo-list-record-id"));
+        Path classesDir = Files.createDirectories(workspace.resolve("classes-vo-list-record-id"));
+        Path generatedDir = Files.createDirectories(workspace.resolve("generated-vo-list-record-id"));
+        writeVoListFixture(sourceDir, "volistrecordidfield", """
+                package volistrecordidfield;
+                public record Cue(Long id, String label) { }
+                """);
+
+        TaskResult result = runTask(sourceDir, classesDir, generatedDir,
+                "Track.java", "Cue.java", "Note.java", "Notes.java");
+
+        assertFalse(result.success(), "a record with an id-shaped field must be rejected");
+        assertTrue(result.diagnostics().stream().anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR
+                        && d.getMessage(Locale.ROOT).contains("looks like an identifier")
+                        && d.getSource() != null && d.getSource().getName().endsWith("Cue.java")),
+                "expected a located identifier-shaped-field diagnostic on Cue:"
+                        + System.lineSeparator() + result.diagnostics());
+    }
+
+    @Test
+    void recordAnnotatedEntityUsedAsListElementIsRejected() throws Exception {
+        // A record annotated @Entity cannot be used as a list element at all: the new
+        // isVO(record) rule would otherwise silently absorb it as an ElementCollection instead of
+        // the EntityCollection its @Entity annotation asks for. This must be an explicit, located
+        // rejection rather than a silent misclassification (issue #4).
+        Path sourceDir = Files.createDirectories(workspace.resolve("src/vo-list-record-entity"));
+        Path classesDir = Files.createDirectories(workspace.resolve("classes-vo-list-record-entity"));
+        Path generatedDir = Files.createDirectories(workspace.resolve("generated-vo-list-record-entity"));
+        Files.writeString(sourceDir.resolve("Note.java"), """
+                package volistrecordentity;
+                import io.github.fludakit.data.annotation.Entity;
+                import io.github.fludakit.data.annotation.Identity;
+                import java.util.List;
+                @Entity
+                public class Note {
+                    @Identity Long id;
+                    List<Tag> tags;
+                    public Long getId() { return id; }
+                    public void setId(Long id) { this.id = id; }
+                    public List<Tag> getTags() { return tags; }
+                    public void setTags(List<Tag> tags) { this.tags = tags; }
+                }
+                """);
+        Files.writeString(sourceDir.resolve("Tag.java"), """
+                package volistrecordentity;
+                import io.github.fludakit.data.annotation.Entity;
+                import io.github.fludakit.data.annotation.Identity;
+                @Entity
+                public record Tag(@Identity Long id, String label) { }
+                """);
+        Files.writeString(sourceDir.resolve("Notes.java"), """
+                package volistrecordentity;
+                import jakarta.data.repository.CrudRepository;
+                import jakarta.data.repository.Repository;
+                @Repository
+                public interface Notes extends CrudRepository<Note, Long> { }
+                """);
+
+        TaskResult result = runTask(sourceDir, classesDir, generatedDir, "Note.java", "Tag.java", "Notes.java");
+
+        assertFalse(result.success(), "a record annotated @Entity used as a list element must be rejected");
+        assertTrue(result.diagnostics().stream().anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR
+                        && d.getMessage(Locale.ROOT).contains("entity-collection element type")
+                        && d.getSource() != null && d.getSource().getName().endsWith("Note.java")),
+                "expected a located entity-collection-element-type diagnostic on Note:"
+                        + System.lineSeparator() + result.diagnostics());
     }
 
     @Test

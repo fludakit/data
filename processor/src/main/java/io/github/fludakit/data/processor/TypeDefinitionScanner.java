@@ -104,11 +104,21 @@ final class TypeDefinitionScanner {
         boolean hasAggregateAnnotation = type.getAnnotation(AggregateRoot.class) != null;
         boolean hasEntityAnnotation = type.getAnnotation(Entity.class) != null;
         boolean hasVOAnnotation = type.getAnnotation(ValueObject.class) != null;
-        
-        // @ValueObject always wins — never treat VOs as entities even when forceEntity=true
-        boolean isAggregate = !hasVOAnnotation && hasAggregateAnnotation;
-        boolean isEntity = !hasVOAnnotation && (forceEntity || hasAggregateAnnotation || hasEntityAnnotation);
-        boolean isVO = hasVOAnnotation;
+        boolean isRecordType = type.getKind() == ElementKind.RECORD;
+
+        if (isRecordType && (hasAggregateAnnotation || hasEntityAnnotation)) {
+            diagnostics.error("fluda-data: record type " + fqn
+                    + " cannot be annotated @Entity or @AggregateRoot — records are only supported as implicit "
+                    + "value objects (issue #4); entities need the mutable, identity-bearing shape a record "
+                    + "does not have", type);
+        }
+
+        // @ValueObject always wins — never treat VOs as entities even when forceEntity=true; a record is
+        // always treated as a value object too, never as an entity, even when @Entity/@AggregateRoot is
+        // (invalidly) present above — reported but not honoured.
+        boolean isVO = hasVOAnnotation || isRecordType;
+        boolean isAggregate = !isVO && hasAggregateAnnotation;
+        boolean isEntity = !isVO && (forceEntity || hasAggregateAnnotation || hasEntityAnnotation);
 
         String tableName = isEntity ? Names.tableName(type.getSimpleName().toString()) : null;
         String ownerSingular = type.getSimpleName().toString();
@@ -129,6 +139,10 @@ final class TypeDefinitionScanner {
             String fieldName = field.getSimpleName().toString();
             TypeMirror fieldType = field.asType();
             int fieldOrder = declarationOrder++;
+
+            if (isRecordType && rejectUnsupportedRecordVOField(type, field)) {
+                continue;
+            }
 
             if (hasIdentityAnnotation(field)) {
                 if (annotatedIdName != null) {
@@ -175,7 +189,7 @@ final class TypeDefinitionScanner {
                     props.scalars(), props.embedded(), props.associations(), props.entityCollections(),
                     props.elementCollections());
         } else {
-            definition = props.toValueObject(fqn);
+            definition = props.toValueObject(fqn, isRecordType);
         }
 
         graph.put(fqn, definition);
@@ -257,9 +271,13 @@ final class TypeDefinitionScanner {
                     new ArrayList<>());
         }
 
-        TypeDefinition.ValueObject toValueObject(String fqn) {
+        /**
+         * @param recordBacked whether the scanned owner is a plain {@code record} rather than a
+         *                      {@code @ValueObject}-annotated class (issue #4).
+         */
+        TypeDefinition.ValueObject toValueObject(String fqn, boolean recordBacked) {
             return new TypeDefinition.ValueObject(fqn, scalars, embedded, associations, entityCollections,
-                    elementCollections);
+                    elementCollections, recordBacked);
         }
     }
 
@@ -278,6 +296,13 @@ final class TypeDefinitionScanner {
             TypeElement elementTE = asTypeElement(elementType);
             if (elementTE == null) return;
 
+            if (isRecordEntityOrAggregate(elementTE)) {
+                diagnostics.error("fluda-data: record type " + elementTE.getQualifiedName()
+                        + " cannot be used as an entity-collection element type ('" + fieldName
+                        + "'); only element-collection and plain embedded-field usage are supported for "
+                        + "records this pass (issue #4)", field);
+                return;
+            }
             if (isVO(elementTE)) {
                 buildElementCollection(fieldName, elementTE, ownerSingular, props.elementCollections(),
                         declarationOrder);
@@ -365,6 +390,13 @@ final class TypeDefinitionScanner {
             if (elementType != null) {
                 TypeElement elementTE = asTypeElement(elementType);
                 if (elementTE != null) {
+                    if (isRecordEntityOrAggregate(elementTE)) {
+                        diagnostics.error("fluda-data: record type " + elementTE.getQualifiedName()
+                                + " cannot be used as an entity-collection element type ('" + fieldName
+                                + "'); only element-collection and plain embedded-field usage are supported "
+                                + "for records this pass (issue #4)", field);
+                        return;
+                    }
                     if (isEntityOrAggregate(elementTE)) {
                         // EntityCollection within a VO
                         String targetFqn = elementTE.getQualifiedName().toString();
@@ -431,10 +463,10 @@ final class TypeDefinitionScanner {
             return true;
         }
         if (!isVO(elementTE)) {
-            if (elementTE.getKind() == ElementKind.RECORD) {
-                diagnostics.error("fluda-data: record element type " + elementFqn
-                        + " is not yet supported as an implicit value object (issue #4)", field);
-            } else if (declaresIdentifier(elementTE)) {
+            // elementTE can no longer be a RECORD here: isVO(TypeElement) now covers every record
+            // (issue #4), so the branch that used to sit here reporting "not yet supported... (issue
+            // #4)" is dead at this specific check and has been removed rather than left dangling.
+            if (declaresIdentifier(elementTE)) {
                 diagnostics.error("fluda-data: element type " + elementFqn + " of field '"
                         + fieldName + "' declares an identifier; annotate it with @Entity", field);
             } else {
@@ -464,14 +496,16 @@ final class TypeDefinitionScanner {
 
     private TypeDefinition buildEmbeddedVO(TypeElement voType) {
         String voFqn = voType.getQualifiedName().toString();
+        boolean recordBacked = voType.getKind() == ElementKind.RECORD;
         if (!inProgress.add(voFqn)) {
             diagnostics.note("Cycle detected in VO scanning: " + voFqn + " — skipping embedded fields", voType);
-            return new TypeDefinition.ValueObject(voFqn, List.of(), List.of(), List.of(), List.of(), List.of());
+            return new TypeDefinition.ValueObject(voFqn, List.of(), List.of(), List.of(), List.of(), List.of(),
+                    recordBacked);
         }
         try {
             Props props = Props.create();
             scanVOProps(voType, props);
-            return props.toValueObject(voFqn);
+            return props.toValueObject(voFqn, recordBacked);
         } finally {
             inProgress.remove(voFqn);
         }
@@ -503,16 +537,61 @@ final class TypeDefinitionScanner {
     }
 
     private void scanVOProps(TypeElement voType, Props props) {
+        boolean recordOwner = voType.getKind() == ElementKind.RECORD;
         int declarationOrder = 0;
         for (Element member : elements.getAllMembers(voType)) {
             if (member.getKind() != ElementKind.FIELD) continue;
             if (member.getModifiers().contains(Modifier.STATIC)) continue;
 
             VariableElement field = (VariableElement) member;
+            if (recordOwner && rejectUnsupportedRecordVOField(voType, field)) continue;
             if (field.getAnnotation(Identity.class) != null) continue;
 
             classifyVOField(field, props, declarationOrder++);
         }
+    }
+
+    /**
+     * Reports, and skips, a record value object's field that this pass does not support yet: an
+     * identifier-shaped field (reinforces the entity/aggregate rejection in {@link #buildDefinition}
+     * at the field level, in case a record slips through as a VO-scanned type that happens to have an
+     * id-shaped field), an {@code @Association}, a {@code List<X>}, or a nested embedded value object
+     * (record-in-record and record-embedding-class-VO are both out of scope for this pass). Returns
+     * {@code false}, reporting nothing, when the field is a plain scalar the record-as-VO shape
+     * supports. Shared by {@link #buildDefinition}'s own field loop (a record scanned directly, e.g.
+     * as an element-collection element type) and by {@link #scanVOProps} (a record scanned as an
+     * embedded field of some other type), so a record cannot slip past one path and not the other.
+     */
+    private boolean rejectUnsupportedRecordVOField(TypeElement voType, VariableElement field) {
+        String voFqn = voType.getQualifiedName().toString();
+        String fieldName = field.getSimpleName().toString();
+
+        if (isIdentifierField(field)) {
+            diagnostics.error("fluda-data: record value object " + voFqn + " field '" + fieldName
+                    + "' looks like an identifier; records are only supported as implicit value objects, "
+                    + "never as entities (issue #4)", field);
+            return true;
+        }
+        if (field.getAnnotation(Association.class) != null) {
+            diagnostics.error("fluda-data: record value object " + voFqn + " field '" + fieldName
+                    + "' cannot be annotated @Association; associations are not yet supported inside a "
+                    + "record value object (issue #4)", field);
+            return true;
+        }
+        if (isList(field.asType())) {
+            diagnostics.error("fluda-data: record value object " + voFqn + " field '" + fieldName
+                    + "' cannot be a List; list-valued fields are not yet supported inside a record value "
+                    + "object (issue #4)", field);
+            return true;
+        }
+        TypeElement fieldTypeElement = asTypeElement(field.asType());
+        if (fieldTypeElement != null && isVO(fieldTypeElement)) {
+            diagnostics.error("fluda-data: record value object " + voFqn + " field '" + fieldName
+                    + "' cannot embed another value object (" + fieldTypeElement.getQualifiedName()
+                    + "); nested embedding inside a record value object is not yet supported (issue #4)", field);
+            return true;
+        }
+        return false;
     }
 
     // ── Entity collection builder ────────────────────────────────────────
@@ -699,8 +778,18 @@ final class TypeDefinitionScanner {
                 || te.getAnnotation(AggregateRoot.class) != null;
     }
 
+    /** A plain {@code record} counts as a value object without the annotation (issue #4). */
     private static boolean isVO(TypeElement te) {
-        return te.getAnnotation(ValueObject.class) != null;
+        return te.getAnnotation(ValueObject.class) != null || te.getKind() == ElementKind.RECORD;
+    }
+
+    /**
+     * A record carrying an {@code @Entity}/{@code @AggregateRoot} annotation it cannot have (issue #4):
+     * {@link #isVO} would otherwise absorb it into the value-object path silently, so every list-element
+     * call site that used to branch on {@link #isEntityOrAggregate} alone must check this FIRST.
+     */
+    private static boolean isRecordEntityOrAggregate(TypeElement te) {
+        return te.getKind() == ElementKind.RECORD && isEntityOrAggregate(te);
     }
 
     /**

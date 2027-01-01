@@ -49,7 +49,7 @@
 
     <properties>
         <fluda-jdbc.version>1.0.0-SNAPSHOT</fluda-jdbc.version>
-        <h2.version>2.5.252</h2.version>
+        <h2.version>2.6.260</h2.version>
         <antlr.version>4.13.2</antlr.version>
         <javapoet.version>1.13.0</javapoet.version>
     </properties>

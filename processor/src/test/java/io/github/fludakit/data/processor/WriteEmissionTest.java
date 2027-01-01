@@ -1666,4 +1666,79 @@ class WriteEmissionTest {
                 "the null-id branch must still insert and bind the initial version:"
                         + System.lineSeparator() + saveBody);
     }
+
+    @Test
+    void anEmbeddedPlainRecordReadsIntoLocalsAndWritesThroughBareAccessors() throws Exception {
+        // Issue #4: a plain record used as an embedded field gets a DIFFERENT row-mapper shape than a
+        // class-backed VO (read every leaf into a local, ONE presence check, ONE canonical-constructor
+        // call — no setters) and a different write-path ACCESSOR (the bare component name, not a
+        // getXxx() getter). compile() also compiles the generated sources, so this run is itself the
+        // proof that entity.getLocation().lat() and `new Point(...)` both type-check against Point's
+        // real canonical constructor.
+        Path sourceDir = Files.createDirectories(workspace.resolve("src/record-embed"));
+        Path classesDir = Files.createDirectories(workspace.resolve("classes-record-embed"));
+        Path generatedDir = Files.createDirectories(workspace.resolve("generated-record-embed"));
+
+        Files.writeString(sourceDir.resolve("Point.java"), """
+                package writerecord;
+                public record Point(double lat, double lon) { }
+                """);
+        Files.writeString(sourceDir.resolve("Place.java"), """
+                package writerecord;
+                import io.github.fludakit.data.annotation.Entity;
+                import io.github.fludakit.data.annotation.Identity;
+                @Entity
+                public class Place {
+                    @Identity Long id;
+                    String name;
+                    Point location;
+                    public Long getId() { return id; }
+                    public void setId(Long id) { this.id = id; }
+                    public String getName() { return name; }
+                    public void setName(String name) { this.name = name; }
+                    public Point getLocation() { return location; }
+                    public void setLocation(Point location) { this.location = location; }
+                }
+                """);
+        Files.writeString(sourceDir.resolve("Places.java"), """
+                package writerecord;
+                import jakarta.data.repository.CrudRepository;
+                import jakarta.data.repository.Repository;
+                @Repository
+                public interface Places extends CrudRepository<Place, Long> { }
+                """);
+
+        compile(sourceDir, classesDir, generatedDir, "Point.java", "Place.java", "Places.java");
+
+        // Row-mapper shape: read-into-locals, then ONE canonical-constructor call, no setters.
+        String rowMapper = sqlFlat(generatedDir.resolve("writerecord/PlaceRowMapper.java"));
+        assertTrue(rowMapper.contains("Double location_lat = rs.getObject(\"location_lat\", Double.class);"),
+                "each leaf must be read into its own local:" + System.lineSeparator() + rowMapper);
+        assertTrue(rowMapper.contains("Double location_lon = rs.getObject(\"location_lon\", Double.class);"),
+                "each leaf must be read into its own local:" + System.lineSeparator() + rowMapper);
+        assertTrue(rowMapper.contains("if (location_lat != null || location_lon != null)"),
+                "the presence check must reuse the same read locals:" + System.lineSeparator() + rowMapper);
+        assertTrue(rowMapper.contains("location = new Point(location_lat, location_lon);"),
+                "the true branch must construct via the canonical constructor in one call:"
+                        + System.lineSeparator() + rowMapper);
+        assertEquals(1, occurrences(rowMapper, "new Point("),
+                "exactly one construction call, no declare-then-assign:" + System.lineSeparator() + rowMapper);
+        assertFalse(rowMapper.contains("location.setLat"),
+                "a record leaf must never be set via a setter:" + System.lineSeparator() + rowMapper);
+        assertFalse(rowMapper.contains("location.setLon"),
+                "a record leaf must never be set via a setter:" + System.lineSeparator() + rowMapper);
+
+        // Write-path shape: the bare accessor, not a getXxx() getter, for a record-backed child.
+        String impl = sqlFlat(generatedDir.resolve("writerecord/Places_.java"));
+        assertTrue(impl.contains(".param(\"location_lat\", entity.getLocation() == null ? null : "
+                        + "entity.getLocation().lat())"),
+                "a record leaf must bind through its bare accessor:" + System.lineSeparator() + impl);
+        assertTrue(impl.contains(".param(\"location_lon\", entity.getLocation() == null ? null : "
+                        + "entity.getLocation().lon())"),
+                "a record leaf must bind through its bare accessor:" + System.lineSeparator() + impl);
+        assertFalse(impl.contains(".getLat()"),
+                "a record leaf must never bind through a getXxx() getter:" + System.lineSeparator() + impl);
+        assertFalse(impl.contains(".getLon()"),
+                "a record leaf must never bind through a getXxx() getter:" + System.lineSeparator() + impl);
+    }
 }

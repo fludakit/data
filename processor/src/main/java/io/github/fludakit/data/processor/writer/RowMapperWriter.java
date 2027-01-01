@@ -136,6 +136,14 @@ public final class RowMapperWriter {
 
     private MethodSpec buildMapRowMethod(ClassName entityType, String entitySimpleName,
                                          TypeDefinition mapping) {
+        // A record-backed value object used as an element-collection element type (the only place a
+        // TOP-LEVEL row mapper is ever built for a ValueObject, per RowMapperWriter#write) has no
+        // no-arg constructor and no setters, so it gets its own method body shape entirely; the
+        // class-backed shape below this branch is untouched.
+        if (mapping instanceof TypeDefinition.ValueObject vo && vo.recordBacked()) {
+            return buildRecordMapRowMethod(entityType, vo);
+        }
+
         String entityVar = Character.toLowerCase(entitySimpleName.charAt(0))
                 + entitySimpleName.substring(1);
 
@@ -184,6 +192,39 @@ public final class RowMapperWriter {
 
         // Return entity
         method.addStatement("return $L", entityVar);
+
+        return method.build();
+    }
+
+    /**
+     * The record-backed shape: no entity variable, no setters, no presence check — a row always
+     * represents one present element here (the parent's own presence check, if any, already gated
+     * this row's existence), so every leaf is read into its own local and handed straight to the
+     * canonical constructor in {@link TypeDefinition#properties()} order. That order is the same
+     * order the record's actual canonical constructor declares its components in: both come from
+     * the same source-declaration order {@code TypeDefinitionScanner} read the fields in, so no
+     * separate reordering step is needed here. A record-backed value object's own properties are,
+     * by construction, scalars only (nested embedding, associations, and list-valued fields are all
+     * rejected for a record VO at scan time — issue #4), so no association/embedded handling is
+     * needed either.
+     */
+    private MethodSpec buildRecordMapRowMethod(ClassName entityType, TypeDefinition.ValueObject mapping) {
+        MethodSpec.Builder method = MethodSpec.methodBuilder("mapRow")
+                .addAnnotation(Override.class)
+                .addModifiers(Modifier.PUBLIC)
+                .returns(entityType)
+                .addParameter(RESULT_SET, "rs")
+                .addParameter(int.class, "rowNum")
+                .addException(ClassName.get("java.sql", "SQLException"));
+
+        java.util.List<String> argVars = new java.util.ArrayList<>();
+        for (TypeDefinition.Prop prop : mapping.properties()) {
+            if (prop instanceof TypeDefinition.Prop.Scalar s) {
+                addNullableScalarReadToVar(method, s.name(), s.columnName(), s.javaType());
+                argVars.add(s.name());
+            }
+        }
+        method.addStatement("return new $T($L)", entityType, String.join(", ", argVars));
 
         return method.build();
     }
@@ -303,6 +344,16 @@ public final class RowMapperWriter {
         ClassName voType = ClassName.bestGuess(voTypeFqn);
         String newPrefix = columnPrefix + io.github.fludakit.data.Names.columnBase(fieldName) + "_";
 
+        // A record-backed nested VO gets its own shape (read-into-locals, ONE presence check, ONE
+        // canonical-constructor call) — see addRecordEmbeddedReadReturning. Nested embedding inside a
+        // record VO is itself rejected at scan time (issue #4), so voMapping.properties() here is
+        // only ever scalars when recordBacked() is true; the class-backed shape below this branch is
+        // untouched.
+        if (voMapping.recordBacked()) {
+            addRecordEmbeddedReadReturning(method, voVar, voType, newPrefix, voMapping);
+            return;
+        }
+
         java.util.List<String> nullCheckVars = new java.util.ArrayList<>();
         java.util.List<Runnable> setters = new java.util.ArrayList<>();
 
@@ -310,7 +361,7 @@ public final class RowMapperWriter {
             if (prop instanceof TypeDefinition.Prop.Scalar s) {
                 String column = newPrefix + s.columnName();
                 String tempVar = voVar + "_" + s.name();
-                addScalarReadToVar(method, tempVar, column, s.javaType());
+                addNullableScalarReadToVar(method, tempVar, column, s.javaType());
                 nullCheckVars.add(tempVar);
                 setters.add(() -> method.addStatement("$L.$L($L)", voVar, setterName(s.name()), tempVar));
             }
@@ -334,6 +385,65 @@ public final class RowMapperWriter {
         method.nextControlFlow("else");
         method.addStatement("$L = null", voVar);
         method.endControlFlow();
+    }
+
+    /**
+     * The record-backed shape for a nested (or top-level-via-embedded-field) record VO: every leaf is
+     * read into its own local FIRST — the same {@link #addScalarReadToVar} machinery the class-backed
+     * shape above uses — THEN one presence check is built from those same locals with the unchanged
+     * {@link #buildPresenceCheck}, THEN the true branch constructs via the record's canonical
+     * constructor in ONE call (no separate declare-then-assign, no setters), and the false branch is
+     * {@code null} — matching the class-backed shape's false branch exactly.
+     */
+    private void addRecordEmbeddedReadReturning(MethodSpec.Builder method, String voVar, ClassName voType,
+                                                 String newPrefix, TypeDefinition.ValueObject voMapping) {
+        java.util.List<String> nullCheckVars = new java.util.ArrayList<>();
+        java.util.List<String> argVars = new java.util.ArrayList<>();
+
+        for (TypeDefinition.Prop prop : voMapping.properties()) {
+            if (prop instanceof TypeDefinition.Prop.Scalar s) {
+                String column = newPrefix + s.columnName();
+                String tempVar = voVar + "_" + s.name();
+                addNullableScalarReadToVar(method, tempVar, column, s.javaType());
+                nullCheckVars.add(tempVar);
+                argVars.add(tempVar);
+            }
+        }
+
+        method.addStatement("$T $L", voType, voVar);
+        method.beginControlFlow("if ($L)", buildPresenceCheck(nullCheckVars));
+        method.addStatement("$L = new $T($L)", voVar, voType, String.join(", ", argVars));
+        method.nextControlFlow("else");
+        method.addStatement("$L = null", voVar);
+        method.endControlFlow();
+    }
+
+    /**
+     * Like {@link #addScalarReadToVar} but, for a primitive {@code typeFqn}, reads through the
+     * boxed JDBC accessor ({@code rs.getObject(column, Double.class)}) instead of the primitive one
+     * ({@code rs.getDouble(column)}).
+     *
+     * <p>{@code rs.getDouble} (and every other primitive getter) returns {@code 0}/{@code false} for
+     * a SQL {@code NULL} column, never a real {@code null} — so a presence check built from its
+     * result can never see an absent leaf. Every caller that null-checks its scalar reads to decide
+     * whether to construct a value object at all (the embedded and record-embedded VO paths) needs
+     * the boxed form for that reason; {@link #addScalarRead}'s plain entity-scalar path keeps the
+     * primitive read, since it has no presence check to protect and is untouched here.</p>
+     */
+    private void addNullableScalarReadToVar(MethodSpec.Builder method, String varName,
+                                            String column, String typeFqn) {
+        TypeName javaType = boxType(typeFqn);
+        CodeBlock readExpr = isPrimitive(typeFqn)
+                ? CodeBlock.of("rs.getObject($S, $T.class)", column, javaType)
+                : buildReadExpression(column, typeFqn);
+        method.addStatement("$T $L = $L", javaType, varName, readExpr);
+    }
+
+    private static boolean isPrimitive(String typeFqn) {
+        return switch (typeFqn) {
+            case "boolean", "byte", "short", "int", "long", "float", "double", "char" -> true;
+            default -> false;
+        };
     }
     private void addScalarReadToVar(MethodSpec.Builder method, String varName,
                                      String column, String typeFqn) {
